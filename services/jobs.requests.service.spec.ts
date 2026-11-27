@@ -14,7 +14,10 @@ jest.mock('bullmq', () => ({
 
 import { Context, ServiceBroker } from 'moleculer';
 import { getRequestData } from '../utils/pdf/requests';
-import JobsRequestsService, { toScreenshotsByHash } from './jobs.requests.service';
+import JobsRequestsService, {
+  findEmptyScreenshots,
+  toScreenshotsByHash,
+} from './jobs.requests.service';
 
 type InitiatePdfGenerate = (this: unknown, ctx: Context<{ id: number }>) => Promise<unknown>;
 
@@ -75,15 +78,31 @@ describe('initiatePdfGenerate', () => {
 });
 
 describe('toScreenshotsByHash', () => {
-  it('reads both single and chunked screenshot results', () => {
+  it('keys a single screenshot by hash and a place screenshot by place', () => {
     expect(
       toScreenshotsByHash([
         { hash: 'a', url: '1' },
         [
-          { hash: 'b', url: '2' },
-          { hash: 'c', url: '3' },
+          { hash: 'b', url: '2', place: 5 },
+          { hash: 'c', url: '3', place: 6 },
         ],
       ]),
-    ).toEqual({ a: '1', b: '2', c: '3' });
+    ).toEqual({ a: '1', 'place:5': '2', 'place:6': '3' });
+  });
+});
+
+describe('findEmptyScreenshots', () => {
+  const requestData = {
+    previewScreenshotHash: 'preview',
+    places: [{ id: 5, hash: 'geometry-changed-since-the-photo' }],
+    informationalForms: {},
+  };
+
+  it('finds a place photographed before its geometry changed', () => {
+    expect(findEmptyScreenshots(requestData, { preview: 'p', 'place:5': 'u' })).toEqual({});
+  });
+
+  it('reports a place with no screenshot', () => {
+    expect(findEmptyScreenshots(requestData, { preview: 'p' })).toEqual({ places: [5] });
   });
 });

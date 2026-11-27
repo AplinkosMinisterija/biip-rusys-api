@@ -106,8 +106,8 @@ describe('saveScreenshots', () => {
     }));
 
     await expect(result).resolves.toEqual([
-      { hash: 'h1', url: 'url-h1' },
-      { hash: 'h2', url: 'url-h2' },
+      { hash: 'h1', url: 'url-h1', place: 1 },
+      { hash: 'h2', url: 'url-h2', place: 2 },
     ]);
     expect(call).toHaveBeenCalledWith('tools.makeScreenshots', {
       url: 'http://maps.test/rusys?screenshot=1&batch=1&place=2',
@@ -120,6 +120,13 @@ describe('saveScreenshots', () => {
 
     await result;
     expect(call).not.toHaveBeenCalledWith('tools.makeScreenshots', expect.anything());
+  });
+
+  it('rejects a batch that returns fewer images than places, uploading nothing', async () => {
+    const { call, result } = run(new Set(), async () => ({ images: ['only-one'] }));
+
+    await expect(result).rejects.toThrow('1 screenshots for 2 places');
+    expect(call).not.toHaveBeenCalledWith('minio.uploadFile', expect.anything(), expect.anything());
   });
 
   it('rejects the chunk when tools fails, uploading nothing', async () => {

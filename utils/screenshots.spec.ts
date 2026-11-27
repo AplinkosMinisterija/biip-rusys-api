@@ -12,4 +12,8 @@ describe('placeScreenshotHash', () => {
   it('differs between places with the same geometry', () => {
     expect(placeScreenshotHash(1, 'a')).not.toBe(placeScreenshotHash(2, 'a'));
   });
+
+  it('refuses a place without a geometry hash', () => {
+    expect(() => placeScreenshotHash(1, '')).toThrow('geometry hash');
+  });
 });

@@ -16,6 +16,7 @@ import {
   getRequestData,
 } from '../utils/pdf/requests';
 import { getObservationFormProperties, getRequestFolderName, LKS_94_CRS } from '../utils/requests';
+import { placeScreenshotKey } from '../utils/screenshots';
 import { AuthType } from './api.service';
 import { Request } from './requests.service';
 import { Tenant } from './tenants.service';
@@ -37,12 +38,42 @@ const SCREENSHOT_JOB_OPTIONS = {
   backoff: { type: 'exponential', delay: 2000 },
 };
 
+// A place's hash can change while its PDF is being made, so its image is looked up by place.
 export function toScreenshotsByHash(values: unknown[]): Record<string, string> {
   const byHash: Record<string, string> = {};
-  for (const { hash, url } of values.flat() as Array<{ hash: string; url: string }>) {
-    byHash[hash] = url;
+  for (const { hash, url, place } of values.flat() as Array<{
+    hash: string;
+    url: string;
+    place?: number;
+  }>) {
+    byHash[place ? placeScreenshotKey(place) : hash] = url;
   }
   return byHash;
+}
+
+export function findEmptyScreenshots(
+  requestData: {
+    previewScreenshotHash: string;
+    places: Array<{ id: number }>;
+    informationalForms: Record<string, { hash: string; forms?: Array<{ id: number }> }>;
+  },
+  screenshots: Record<string, string>,
+) {
+  const empty: { request?: boolean; places?: number[]; informationalForms?: number[][] } = {};
+
+  if (requestData.places.length && !screenshots[requestData.previewScreenshotHash]) {
+    empty.request = true;
+  }
+
+  const places = requestData.places.filter(({ id }) => !screenshots[placeScreenshotKey(id)]);
+  if (places.length) empty.places = places.map(({ id }) => id);
+
+  const forms = Object.values(requestData.informationalForms).filter(
+    ({ hash }) => !screenshots[hash],
+  );
+  if (forms.length) empty.informationalForms = forms.map((item) => item.forms?.map((f) => f.id));
+
+  return empty;
 }
 
 @Service({
@@ -81,29 +112,10 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const requestData = await getRequestData(ctx, id);
 
-    const emptyScreenshots: any = {};
-
     const placesCount = requestData?.places?.length || 0;
     const informationalFormsCount = Object.keys(requestData?.informationalForms)?.length || 0;
 
-    // general preview screenshot should be in place when there are places
-    if (!!placesCount && !screenshotsByHash[requestData.previewScreenshotHash]) {
-      emptyScreenshots.request = id;
-    }
-
-    requestData?.places.forEach((p) => {
-      if (!screenshotsByHash[p.hash]) {
-        emptyScreenshots.places = emptyScreenshots.places || [];
-        emptyScreenshots.places.push(p.id);
-      }
-    });
-
-    Object.values(requestData?.informationalForms).forEach((value) => {
-      if (!screenshotsByHash[value.hash]) {
-        emptyScreenshots.informationalForms = emptyScreenshots.informationalForms || [];
-        emptyScreenshots.informationalForms.push(value.forms?.map((f: any) => f.id));
-      }
-    });
+    const emptyScreenshots = findEmptyScreenshots(requestData, screenshotsByHash);
 
     if (Object.keys(emptyScreenshots).length) {
       throwValidationError('Empty screenshots', {
@@ -456,7 +468,7 @@ export default class JobsRequestsService extends moleculer.Service {
 
     // set screenshots for places
     requestData?.places.forEach((p) => {
-      p.screenshot = screenshotsByHash[p.hash] || '';
+      p.screenshot = screenshotsByHash[placeScreenshotKey(p.id)] || '';
     });
 
     // set screenshots for informational forms

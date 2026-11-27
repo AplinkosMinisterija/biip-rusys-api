@@ -98,7 +98,7 @@ export default class JobsService extends moleculer.Service {
   })
   async saveScreenshots(
     ctx: Context<{ url: string; places: Array<{ id: number; hash: string }> }>,
-  ): Promise<Array<{ hash: string; url: string }>> {
+  ): Promise<Array<{ hash: string; url: string; place: number }>> {
     const { url, places } = ctx.params;
 
     const cached = await Promise.all(places.map(({ hash }) => this.cachedScreenshotUrl(ctx, hash)));
@@ -113,6 +113,12 @@ export default class JobsService extends moleculer.Service {
         },
       );
 
+      if (images?.length !== missing.length) {
+        throw new Error(
+          `tools returned ${images?.length} screenshots for ${missing.length} places`,
+        );
+      }
+
       for (const [index, { hash }] of missing.entries()) {
         await this.uploadScreenshot(ctx, Readable.from(Buffer.from(images[index], 'base64')), hash);
       }
@@ -121,10 +127,10 @@ export default class JobsService extends moleculer.Service {
     ctx.locals.job?.updateProgress(100);
 
     return Promise.all(
-      places.map(async ({ hash }, index) => {
+      places.map(async ({ id, hash }, index) => {
         const screenshotUrl = cached[index] || (await this.cachedScreenshotUrl(ctx, hash));
         if (!screenshotUrl) throw new Error(`Screenshot ${hash} is empty`);
-        return { hash, url: screenshotUrl };
+        return { hash, url: screenshotUrl, place: id };
       }),
     );
   }
