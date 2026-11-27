@@ -13,6 +13,7 @@ import {
   getInformationalForms,
   getMapsSearchParams,
   getPlaces,
+  getPlaceScreenshotRefs,
   getRequestData,
 } from '../utils/pdf/requests';
 import { getObservationFormProperties, getRequestFolderName, LKS_94_CRS } from '../utils/requests';
@@ -110,12 +111,13 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const screenshotsByHash = toScreenshotsByHash(Object.values(childrenValues));
 
-    const requestData = await getRequestData(ctx, id);
+    const requestData = await getRequestData(ctx, id, { loadPlaces: false, loadLegend: false });
+    const places = await getPlaceScreenshotRefs(ctx, id, requestData.requestDate);
 
-    const placesCount = requestData?.places?.length || 0;
+    const placesCount = places.length;
     const informationalFormsCount = Object.keys(requestData?.informationalForms)?.length || 0;
 
-    const emptyScreenshots = findEmptyScreenshots(requestData, screenshotsByHash);
+    const emptyScreenshots = findEmptyScreenshots({ ...requestData, places }, screenshotsByHash);
 
     if (Object.keys(emptyScreenshots).length) {
       throwValidationError('Empty screenshots', {
@@ -327,7 +329,8 @@ export default class JobsRequestsService extends moleculer.Service {
     const data: any[] = [];
 
     const { id } = ctx.params;
-    const requestData = await getRequestData(ctx, id);
+    const requestData = await getRequestData(ctx, id, { loadPlaces: false, loadLegend: false });
+    const places = await getPlaceScreenshotRefs(ctx, id, requestData.requestDate);
 
     const params = await getMapsSearchParams(ctx);
 
@@ -369,8 +372,8 @@ export default class JobsRequestsService extends moleculer.Service {
         action: 'saveScreenshot',
         options: SCREENSHOT_JOB_OPTIONS,
       })),
-      ..._.chunk(requestData?.places, PLACE_SCREENSHOT_CHUNK).map((places) => ({
-        params: { url: placesUrl, places: places.map(({ id, hash }) => ({ id, hash })) },
+      ..._.chunk(places, PLACE_SCREENSHOT_CHUNK).map((chunk) => ({
+        params: { url: placesUrl, places: chunk },
         name: 'jobs',
         action: 'saveScreenshots',
         options: SCREENSHOT_JOB_OPTIONS,

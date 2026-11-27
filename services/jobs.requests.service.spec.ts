@@ -1,5 +1,7 @@
 jest.mock('../utils/pdf/requests', () => ({
+  PDF_PART_PLACES: 400,
   getRequestData: jest.fn(),
+  getPlaceScreenshotRefs: jest.fn(),
   getMapsSearchParams: jest.fn().mockResolvedValue(new URLSearchParams()),
 }));
 
@@ -13,7 +15,7 @@ jest.mock('bullmq', () => ({
 }));
 
 import { Context, ServiceBroker } from 'moleculer';
-import { getRequestData } from '../utils/pdf/requests';
+import { getPlaceScreenshotRefs, getRequestData } from '../utils/pdf/requests';
 import JobsRequestsService, {
   findEmptyScreenshots,
   toScreenshotsByHash,
@@ -28,13 +30,16 @@ const { initiatePdfGenerate } = JobsRequestsService.prototype as unknown as {
 const childrenFor = async (placeCount: number) => {
   (getRequestData as jest.Mock).mockResolvedValue({
     id: 7,
+    requestDate: '2026-01-01',
     previewScreenshotHash: 'preview',
-    places: Array.from({ length: placeCount }, (_, index) => ({
+    informationalForms: { 3: { hash: 'forms-3', forms: [{ id: 30 }] } },
+  });
+  (getPlaceScreenshotRefs as jest.Mock).mockResolvedValue(
+    Array.from({ length: placeCount }, (_, index) => ({
       id: index + 1,
       hash: `place-${index + 1}`,
     })),
-    informationalForms: { 3: { hash: 'forms-3', forms: [{ id: 30 }] } },
-  });
+  );
   const broker = new ServiceBroker({ logger: false });
   // The mixin only reads the connection options here; nothing connects until the broker starts.
   Object.assign(broker, { cacher: { client: { options: {} } } });
@@ -63,6 +68,17 @@ describe('initiatePdfGenerate', () => {
         removeDependencyOnFailure: true,
       }),
     );
+  });
+
+  it('reads only place references, not every place with its forms', async () => {
+    await childrenFor(3);
+
+    expect(getRequestData).toHaveBeenCalledWith(
+      expect.anything(),
+      7,
+      expect.objectContaining({ loadPlaces: false }),
+    );
+    expect(getPlaceScreenshotRefs).toHaveBeenCalledWith(expect.anything(), 7, '2026-01-01');
   });
 
   it('sends the places in chunks of 25', async () => {

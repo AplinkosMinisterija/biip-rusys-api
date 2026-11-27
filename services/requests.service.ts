@@ -745,15 +745,22 @@ export default class RequestsService extends moleculer.Service {
       },
       limit: 'number|convert|optional',
       offset: 'number|convert|optional',
+      pdfOrder: 'boolean|optional',
     },
     // cache: {
     //   keys: ['id', 'date'],
     // },
   })
   async getPlacesByRequest(
-    ctx: Context<{ id: number | number[]; date: string; offset?: number; limit?: number }>,
+    ctx: Context<{
+      id: number | number[];
+      date: string;
+      offset?: number;
+      limit?: number;
+      pdfOrder?: boolean;
+    }>,
   ) {
-    const { id, date, limit, offset } = ctx.params;
+    const { id, date, limit, offset, pdfOrder } = ctx.params;
     const ids = Array.isArray(id) ? id : [id];
 
     const requests: Request[] = await ctx.call('requests.resolve', {
@@ -763,7 +770,11 @@ export default class RequestsService extends moleculer.Service {
 
     const result = await Promise.all(
       requests.map((request) =>
-        getPlacesByRequestIds([request.id], request.inheritedSpecies, date, { limit, offset }),
+        getPlacesByRequestIds([request.id], request.inheritedSpecies, date, {
+          limit,
+          offset,
+          pdfOrder,
+        }),
       ),
     );
 

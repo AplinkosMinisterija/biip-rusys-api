@@ -23,6 +23,7 @@ import { getFormsByDateAndPlaceIds } from '../db.queries';
 import { toMD5Hash } from '../functions';
 import { placeScreenshotHash } from '../screenshots';
 import { buildClassifiers, RequestClassifiers, speciesClassifiers } from './classifiers';
+import { comparePlacesForPdf } from './order';
 import _ from 'lodash';
 
 const dateFormat = 'YYYY-MM-DD';
@@ -194,6 +195,7 @@ export async function getPlaces(
         date,
         limit: opts.limit,
         offset: opts.offset,
+        pdfOrder: true,
       },
       { timeout: 0 },
     );
@@ -250,9 +252,7 @@ export async function getPlaces(
           }),
       };
     })
-    .sort((p1: any, p2: any) => {
-      return moment(p2.placeLastObservedAt).diff(moment(p1.placeLastObservedAt));
-    });
+    .sort(comparePlacesForPdf);
 
   return mappedPlaces;
 }
@@ -336,6 +336,48 @@ export async function getInformationalForms(
   return mappedForms;
 }
 
+export const PDF_PART_PLACES = 400;
+
+export async function getPlaceScreenshotRefs(ctx: Context, requestId: number, date: string) {
+  const refs: Array<{ id: number; hash: string }> = [];
+  for (let offset = 0; ; offset += PDF_PART_PLACES) {
+    const page: Array<{ placeId: number; geomHash: string }> = await ctx.call(
+      'requests.getPlacesByRequest',
+      { id: requestId, date: formatDate(date), limit: PDF_PART_PLACES, offset },
+      { timeout: 0 },
+    );
+    refs.push(
+      ...page.map((p) => ({ id: p.placeId, hash: placeScreenshotHash(p.placeId, p.geomHash) })),
+    );
+    if (page.length < PDF_PART_PLACES) return refs;
+  }
+}
+
+export async function getPlaceTableRows(
+  ctx: Context,
+  requestId: number,
+  opts: { date: string; translatesAndFormTypes?: RequestClassifiers },
+) {
+  const rows: Array<{
+    placeCode: string;
+    placeAreaText: string;
+    placeLastObservedAt: string;
+    species: number;
+  }> = [];
+  for (let offset = 0; ; offset += PDF_PART_PLACES) {
+    const page = await getPlaces(ctx, requestId, { ...opts, limit: PDF_PART_PLACES, offset });
+    rows.push(
+      ...page.map(({ placeCode, placeAreaText, placeLastObservedAt, species }) => ({
+        placeCode,
+        placeAreaText,
+        placeLastObservedAt,
+        species,
+      })),
+    );
+    if (page.length < PDF_PART_PLACES) return rows;
+  }
+}
+
 export async function getRequestData(
   ctx: Context,
   id: number,
@@ -343,6 +385,7 @@ export async function getRequestData(
     loadLegend?: boolean;
     loadPlaces?: boolean;
     loadInformationalForms?: boolean;
+    placesRange?: { offset: number; limit: number };
   } = {},
 ) {
   opts = _.merge({}, { loadLegend: true, loadPlaces: true, loadInformationalForms: true }, opts);
@@ -364,7 +407,11 @@ export async function getRequestData(
 
   let places, informationalForms;
   if (opts.loadPlaces) {
-    places = await getPlaces(ctx, id, { date: requestDate, translatesAndFormTypes });
+    places = await getPlaces(ctx, id, {
+      date: requestDate,
+      translatesAndFormTypes,
+      ...opts.placesRange,
+    });
   }
   if (opts.loadInformationalForms) {
     informationalForms = await getInformationalForms(ctx, id, {
