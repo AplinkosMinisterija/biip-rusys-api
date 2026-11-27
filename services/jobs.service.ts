@@ -10,6 +10,7 @@ import { toReadableStream } from '../utils/functions';
 const screenshotConcurrency = Number.parseInt(process.env.SCREENSHOT_CONCURRENCY || '', 10);
 const SCREENSHOT_FOLDER = 'temp/screenshots';
 const SCREENSHOT_REUSE_DAYS = 5;
+const SCREENSHOT_HASH = { type: 'string', pattern: /^[a-f0-9]{32}$/ };
 
 @Service({
   name: 'jobs',
@@ -27,9 +28,10 @@ const SCREENSHOT_REUSE_DAYS = 5;
 export default class JobsService extends moleculer.Service {
   @Action({
     queue: true,
+    visibility: 'protected',
     params: {
       url: 'string',
-      hash: 'string',
+      hash: SCREENSHOT_HASH,
       data: {
         type: 'object',
         optional: true,
@@ -83,12 +85,13 @@ export default class JobsService extends moleculer.Service {
 
   @Action({
     queue: true,
+    visibility: 'protected',
     params: {
       url: 'string',
       places: {
         type: 'array',
         min: 1,
-        items: { type: 'object', props: { id: 'number', hash: 'string' } },
+        items: { type: 'object', props: { id: 'number', hash: SCREENSHOT_HASH } },
       },
     },
     timeout: 0,

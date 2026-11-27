@@ -37,6 +37,32 @@ describe('jobs service', () => {
   });
 });
 
+describe('screenshot actions', () => {
+  const actions = createJobsService().schema.actions as Record<
+    string,
+    { visibility?: string; params: Record<string, unknown> }
+  >;
+
+  it('keeps the screenshot actions off the API gateway', () => {
+    expect(actions.saveScreenshot.visibility).toBe('protected');
+    expect(actions.saveScreenshots.visibility).toBe('protected');
+  });
+
+  it('accepts only an md5 as the object name of a screenshot', () => {
+    const placeHash = (
+      actions.saveScreenshots.params.places as {
+        items: { props: { hash: { pattern: RegExp } } };
+      }
+    ).items.props.hash.pattern;
+    const singleHash = (actions.saveScreenshot.params.hash as { pattern: RegExp }).pattern;
+
+    for (const pattern of [placeHash, singleHash]) {
+      expect(pattern.test('0cc175b9c0f1b6a831c399e269772661')).toBe(true);
+      expect(pattern.test('../uploads/forms/x')).toBe(false);
+    }
+  });
+});
+
 type SaveScreenshots = (
   this: unknown,
   ctx: {
