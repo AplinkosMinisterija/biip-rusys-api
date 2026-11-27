@@ -19,13 +19,21 @@ describe('tools service', () => {
   let broker: ServiceBroker;
   let received: { body: string; path?: string; method?: string };
   let respond: (res: ServerResponse) => void;
+  const sentBodies: Array<Record<string, unknown>> = [];
 
   beforeAll(async () => {
     server = createServer((req, res) => {
       received.method = req.method;
       received.path = req.url;
-      req.on('data', (chunk) => (received.body += chunk));
-      req.on('end', () => respond(res));
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+        received.body += chunk;
+      });
+      req.on('end', () => {
+        sentBodies.push(body ? JSON.parse(body) : {});
+        respond(res);
+      });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     process.env.TOOLS_HOST = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -95,6 +103,24 @@ describe('tools service', () => {
       };
 
       await expect(call('tools.makeScreenshots', batch)).rejects.toThrow('502');
+    });
+  });
+
+  describe('mergePdfs', () => {
+    it('posts the parts to /pdf/merge with the layout makePdf prints with', async () => {
+      await readAll(
+        await call('tools.mergePdfs', { parts: ['http://minio.test/a'], footer: '<b>n</b>' }),
+      );
+      await readAll(await call('tools.makePdf', { url: 'http://example.test/page' }));
+
+      const [merge, single] = sentBodies.splice(-2);
+      expect(received.path).toBe('/pdf');
+      expect(merge).toMatchObject({ parts: ['http://minio.test/a'], footer: '<b>n</b>' });
+      expect({ height: merge.height, width: merge.width, margin: merge.margin }).toEqual({
+        height: single.height,
+        width: single.width,
+        margin: single.margin,
+      });
     });
   });
 

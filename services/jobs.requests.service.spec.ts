@@ -18,9 +18,11 @@ jest.mock('bullmq', () => ({
 
 import { Context, ServiceBroker } from 'moleculer';
 import { getPlaceScreenshotRefs, getPlaceTableRows, getRequestData } from '../utils/pdf/requests';
+import { Readable } from 'stream';
 import JobsRequestsService, {
   findEmptyScreenshots,
   getRequestPdfData,
+  listPdfParts,
   toScreenshotsByHash,
 } from './jobs.requests.service';
 
@@ -168,5 +170,135 @@ describe('getRequestPdfData', () => {
 
     expect(getRequestData).toHaveBeenCalledWith(ctx, 7, { loadPlaces: false, loadLegend: false });
     expect(data).toMatchObject({ sections: { informational: true }, places: [] });
+  });
+});
+
+describe('listPdfParts', () => {
+  const describeParts = (placesCount: number, withInformational: boolean) =>
+    listPdfParts(placesCount, withInformational).map(({ part, offset }) => `${part}@${offset}`);
+
+  it('splits the places 400 at a time after the summary, then the informational forms', () => {
+    expect(describeParts(401, true)).toEqual([
+      'summary@0',
+      'places@0',
+      'places@400',
+      'informational@0',
+    ]);
+  });
+
+  it('adds no empty places part when the count is a multiple of 400', () => {
+    expect(describeParts(800, true)).toEqual([
+      'summary@0',
+      'places@0',
+      'places@400',
+      'informational@0',
+    ]);
+  });
+
+  it('has no informational part for an invasive request', () => {
+    expect(describeParts(401, false)).toEqual(['summary@0', 'places@0', 'places@400']);
+  });
+});
+
+type GenerateAndSavePdf = (this: unknown, ctx: unknown) => Promise<unknown>;
+
+describe('generateAndSavePdf', () => {
+  const { generateAndSavePdf } = JobsRequestsService.prototype as unknown as {
+    generateAndSavePdf: GenerateAndSavePdf;
+  };
+
+  const run = async (
+    placeCount: number,
+    makePdf: () => Promise<unknown> = async () => Readable.from(['%PDF']),
+  ) => {
+    process.env.JWT_MAPS_SECRET = 'test-secret';
+    const refs = Array.from({ length: placeCount }, (_, index) => ({
+      id: index + 1,
+      hash: `h${index + 1}`,
+    }));
+    (getRequestData as jest.Mock).mockReset().mockResolvedValue({
+      requestDate: '2026-01-01',
+      previewScreenshotHash: 'preview',
+      informationalForms: {},
+      isInvasive: false,
+      systemNameFooter: 'Išrašas',
+    });
+    (getPlaceScreenshotRefs as jest.Mock).mockReset().mockResolvedValue(refs);
+    const call = jest.fn(async (action: string): Promise<unknown> => {
+      if (action === 'requests.resolve')
+        return { id: 7, createdAt: '2026-01-01', createdBy: { id: 1 } };
+      if (action === 'tools.makePdf') return makePdf();
+      if (action === 'tools.mergePdfs') return Readable.from(['%PDF merged']);
+      if (action === 'minio.uploadFile')
+        return { path: 'temp/part', presignedUrl: 'http://minio.test/part', url: 'http://file' };
+      return undefined;
+    });
+    const ctx = {
+      params: { id: 7 },
+      call,
+      locals: {
+        job: {
+          id: 'job',
+          getChildrenValues: async () => ({
+            preview: { hash: 'preview', url: 'p' },
+            places: refs.map(({ id, hash }) => ({ hash, url: 'u', place: id })),
+          }),
+        },
+      },
+    };
+    const self = {
+      broker: { cacher: { set: jest.fn() } },
+      printPdfInParts: (JobsRequestsService.prototype as unknown as { printPdfInParts: unknown })
+        .printPdfInParts,
+    };
+    const result = generateAndSavePdf.call(self, ctx);
+    return { call, result };
+  };
+  const calls = (call: jest.Mock, action: string) =>
+    call.mock.calls.filter(([name]) => name === action);
+
+  it('prints a PDF of up to 400 places in one go, as before', async () => {
+    const { call, result } = await run(400);
+    await result;
+
+    expect(calls(call, 'tools.makePdf')).toHaveLength(1);
+    expect(calls(call, 'tools.mergePdfs')).toHaveLength(0);
+  });
+
+  it('prints a larger PDF in parts and joins them', async () => {
+    const { call, result } = await run(401);
+    await result;
+
+    const partUrls = calls(call, 'tools.makePdf').map(
+      ([, params]) => (params as { url: string }).url,
+    );
+    expect(partUrls.map((url) => url.replace(/^.*&part=/, ''))).toEqual([
+      'summary&offset=0',
+      'places&offset=0',
+      'places&offset=400',
+      'informational&offset=0',
+    ]);
+    expect(calls(call, 'tools.makePdf')[0][1]).toMatchObject({
+      footer: expect.not.stringContaining('pageNumber'),
+    });
+    expect(calls(call, 'tools.mergePdfs')[0][1]).toMatchObject({
+      parts: Array(4).fill('http://minio.test/part'),
+      footer: expect.stringContaining('pageNumber'),
+    });
+    expect(calls(call, 'minio.removeFile')).toHaveLength(4);
+    expect(calls(call, 'requests.saveGeneratedPdf')).toHaveLength(1);
+  });
+
+  it('saves nothing and removes the printed parts when a part fails', async () => {
+    let printed = 0;
+    const { call, result } = await run(401, async () => {
+      printed += 1;
+      if (printed === 3) throw new Error('print failed');
+      return Readable.from(['%PDF']);
+    });
+
+    await expect(result).rejects.toThrow('print failed');
+    expect(calls(call, 'requests.saveGeneratedPdf')).toHaveLength(0);
+    expect(calls(call, 'minio.removeFile').length).toBe(calls(call, 'minio.uploadFile').length);
   });
 });

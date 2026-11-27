@@ -2,11 +2,12 @@
 
 import _ from 'lodash';
 import moleculer, { Context } from 'moleculer';
-import { Action, Service } from 'moleculer-decorators';
+import { Action, Method, Service } from 'moleculer-decorators';
 import moment from 'moment';
 import { PassThrough, Readable } from 'stream';
 import BullMqMixin from '../mixins/bullmq.mixin';
 import { FILE_TYPES, throwNotFoundError, throwValidationError } from '../types';
+import type { FileUploadResponse } from './minio.service';
 import { toHmacHash, toMD5Hash } from '../utils/functions';
 import { getTemplateHtml } from '../utils/html';
 import {
@@ -123,6 +124,19 @@ export async function getRequestPdfData(
   };
 }
 
+const PDF_PARTS_AT_ONCE = 2;
+// The bucket expires this prefix after 7 days, which is also the presigned url's life.
+const PDF_PART_FOLDER = 'temp';
+
+export function listPdfParts(placesCount: number, withInformational: boolean) {
+  const parts: Array<{ part: RequestPdfPart; offset: number }> = [{ part: 'summary', offset: 0 }];
+  for (let offset = 0; offset < placesCount; offset += PDF_PART_PLACES) {
+    parts.push({ part: 'places', offset });
+  }
+  if (withInformational) parts.push({ part: 'informational', offset: 0 });
+  return parts;
+}
+
 @Service({
   name: 'jobs.requests',
   mixins: [BullMqMixin],
@@ -181,15 +195,21 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const secret = getRequestSecret(request);
 
-    const footerHtml = getTemplateHtml('footer.ejs', {
-      id,
-      systemName: requestData.systemNameFooter,
-    });
+    const footerHtml = (numbers?: 'none' | 'only') =>
+      getTemplateHtml('footer.ejs', { id, systemName: requestData.systemNameFooter, numbers });
+    const htmlUrl = (query = '') =>
+      `${process.env.SERVER_HOST}/jobs/requests/${id}/html?secret=${secret}&skey=${screenshotsHash}${query}`;
 
-    const pdf: NodeJS.ReadableStream = await ctx.call('tools.makePdf', {
-      url: `${process.env.SERVER_HOST}/jobs/requests/${id}/html?secret=${secret}&skey=${screenshotsHash}`,
-      footer: footerHtml,
-    });
+    const pdf: NodeJS.ReadableStream =
+      placesCount <= PDF_PART_PLACES
+        ? await ctx.call('tools.makePdf', { url: htmlUrl(), footer: footerHtml() })
+        : await this.printPdfInParts(
+            ctx,
+            id,
+            listPdfParts(placesCount, !requestData.isInvasive),
+            htmlUrl,
+            footerHtml,
+          );
 
     const folder = getRequestFolderName(
       request.createdBy as unknown as User,
@@ -532,5 +552,53 @@ export default class JobsRequestsService extends moleculer.Service {
     requestData.previewScreenshot = screenshotsByHash[requestData.previewScreenshotHash] || '';
 
     return getTemplateHtml('request-pdf.ejs', requestData);
+  }
+
+  @Method
+  async printPdfInParts(
+    ctx: Context,
+    id: number,
+    parts: Array<{ part: RequestPdfPart; offset: number }>,
+    htmlUrl: (query: string) => string,
+    footerHtml: (numbers: 'none' | 'only') => string,
+  ): Promise<NodeJS.ReadableStream> {
+    const uploaded: FileUploadResponse[] = [];
+    const printPart = async ({ part, offset }: { part: RequestPdfPart; offset: number }) => {
+      const pdf: NodeJS.ReadableStream = await ctx.call('tools.makePdf', {
+        url: htmlUrl(`&part=${part}&offset=${offset}`),
+        footer: footerHtml('none'),
+      });
+      // No `name`: a random object name keeps a part of the extract unguessable.
+      const object: FileUploadResponse = await ctx.call(
+        'minio.uploadFile',
+        {
+          payload: pdf,
+          folder: PDF_PART_FOLDER,
+          isPrivate: true,
+          types: FILE_TYPES,
+          presign: true,
+        },
+        {
+          meta: { mimetype: 'application/pdf', filename: `israsas-${id}-${part}.pdf` },
+          timeout: 0,
+        },
+      );
+      uploaded.push(object);
+      return object;
+    };
+
+    try {
+      const urls: string[] = [];
+      for (const batch of _.chunk(parts, PDF_PARTS_AT_ONCE)) {
+        const objects = await Promise.all(batch.map(printPart));
+        urls.push(...objects.map((object) => object.presignedUrl));
+      }
+
+      return await ctx.call('tools.mergePdfs', { parts: urls, footer: footerHtml('only') });
+    } finally {
+      for (const { path } of uploaded) {
+        await ctx.call('minio.removeFile', { path });
+      }
+    }
   }
 }

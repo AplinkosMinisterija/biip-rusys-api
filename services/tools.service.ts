@@ -30,6 +30,13 @@ const VECTOR_EXPORT_PARAMS = {
   srid: 'number',
 };
 
+// A part printed alone and the whole PDF must share one layout, or their pages would not line up.
+const PDF_LAYOUT = {
+  height: 877,
+  width: 620,
+  margin: { top: 50, bottom: 50, left: 50, right: 50 },
+};
+
 @Service({
   name: 'tools',
 })
@@ -135,19 +142,22 @@ export default class ToolsService extends moleculer.Service {
     const { url, footer, header } = ctx.params;
 
     // Not `fetch`: undici abandons a response after 300s of waiting for headers, and tools takes minutes to print a large request.
-    return this.postToTools('/pdf', {
-      url,
-      height: 877,
-      width: 620,
-      footer,
-      header,
-      margin: {
-        top: 50,
-        bottom: 50,
-        left: 50,
-        right: 50,
-      },
-    });
+    return this.postToTools('/pdf', { url, footer, header, ...PDF_LAYOUT });
+  }
+
+  @Action({
+    params: {
+      parts: { type: 'array', min: 1, items: 'string' },
+      footer: 'string',
+    },
+    visibility: 'protected',
+    timeout: 0,
+  })
+  async mergePdfs(
+    ctx: Context<{ parts: string[]; footer: string }>,
+  ): Promise<NodeJS.ReadableStream> {
+    const { parts, footer } = ctx.params;
+    return this.postToTools('/pdf/merge', { parts, footer, ...PDF_LAYOUT });
   }
 
   @Action({
