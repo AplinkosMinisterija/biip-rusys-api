@@ -337,6 +337,8 @@ export async function getInformationalForms(
 }
 
 export const PDF_PART_PLACES = 400;
+export const REQUEST_PDF_PARTS = ['summary', 'places', 'informational'] as const;
+export type RequestPdfPart = typeof REQUEST_PDF_PARTS[number];
 
 export async function getPlaceScreenshotRefs(ctx: Context, requestId: number, date: string) {
   const refs: Array<{ id: number; hash: string }> = [];

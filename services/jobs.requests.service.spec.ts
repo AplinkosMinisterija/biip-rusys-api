@@ -2,6 +2,8 @@ jest.mock('../utils/pdf/requests', () => ({
   PDF_PART_PLACES: 400,
   getRequestData: jest.fn(),
   getPlaceScreenshotRefs: jest.fn(),
+  getPlaceTableRows: jest.fn(),
+  REQUEST_PDF_PARTS: ['summary', 'places', 'informational'],
   getMapsSearchParams: jest.fn().mockResolvedValue(new URLSearchParams()),
 }));
 
@@ -15,9 +17,10 @@ jest.mock('bullmq', () => ({
 }));
 
 import { Context, ServiceBroker } from 'moleculer';
-import { getPlaceScreenshotRefs, getRequestData } from '../utils/pdf/requests';
+import { getPlaceScreenshotRefs, getPlaceTableRows, getRequestData } from '../utils/pdf/requests';
 import JobsRequestsService, {
   findEmptyScreenshots,
+  getRequestPdfData,
   toScreenshotsByHash,
 } from './jobs.requests.service';
 
@@ -120,5 +123,50 @@ describe('findEmptyScreenshots', () => {
 
   it('reports a place with no screenshot', () => {
     expect(findEmptyScreenshots(requestData, { preview: 'p' })).toEqual({ places: [5] });
+  });
+});
+
+describe('getRequestPdfData', () => {
+  const ctx = {} as Context;
+  beforeEach(() => {
+    (getRequestData as jest.Mock)
+      .mockReset()
+      .mockResolvedValue({ requestDate: '2026-01-01', translates: {} });
+    (getPlaceTableRows as jest.Mock).mockReset().mockResolvedValue([{ placeCode: 'RAD-1' }]);
+  });
+
+  it('renders the whole document when no part is asked for', async () => {
+    const data = await getRequestPdfData(ctx, 7);
+
+    expect(data).toMatchObject({
+      sections: { summary: true, places: true, informational: true },
+      placesOffset: 0,
+    });
+    expect(getRequestData).toHaveBeenCalledWith(ctx, 7);
+  });
+
+  it('loads only the places of a places part', async () => {
+    const data = await getRequestPdfData(ctx, 7, 'places', 400);
+
+    expect(getRequestData).toHaveBeenCalledWith(ctx, 7, {
+      loadLegend: false,
+      loadInformationalForms: false,
+      placesRange: { offset: 400, limit: 400 },
+    });
+    expect(data).toMatchObject({ sections: { places: true }, placesOffset: 400 });
+  });
+
+  it('gives the summary every place as a table row, without their forms', async () => {
+    const data = await getRequestPdfData(ctx, 7, 'summary');
+
+    expect(getRequestData).toHaveBeenCalledWith(ctx, 7, { loadPlaces: false });
+    expect(data).toMatchObject({ sections: { summary: true }, places: [{ placeCode: 'RAD-1' }] });
+  });
+
+  it('loads no places for the informational part', async () => {
+    const data = await getRequestPdfData(ctx, 7, 'informational');
+
+    expect(getRequestData).toHaveBeenCalledWith(ctx, 7, { loadPlaces: false, loadLegend: false });
+    expect(data).toMatchObject({ sections: { informational: true }, places: [] });
   });
 });

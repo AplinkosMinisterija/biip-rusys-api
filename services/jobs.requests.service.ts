@@ -14,7 +14,11 @@ import {
   getMapsSearchParams,
   getPlaces,
   getPlaceScreenshotRefs,
+  getPlaceTableRows,
   getRequestData,
+  PDF_PART_PLACES,
+  REQUEST_PDF_PARTS,
+  RequestPdfPart,
 } from '../utils/pdf/requests';
 import { getObservationFormProperties, getRequestFolderName, LKS_94_CRS } from '../utils/requests';
 import { placeScreenshotKey } from '../utils/screenshots';
@@ -75,6 +79,48 @@ export function findEmptyScreenshots(
   if (forms.length) empty.informationalForms = forms.map((item) => item.forms?.map((f) => f.id));
 
   return empty;
+}
+
+export async function getRequestPdfData(
+  ctx: Context,
+  id: number,
+  part?: RequestPdfPart,
+  offset = 0,
+) {
+  if (part === 'summary') {
+    const data = await getRequestData(ctx, id, { loadPlaces: false });
+    const places = await getPlaceTableRows(ctx, id, {
+      date: data.requestDate,
+      translatesAndFormTypes: data.translates,
+    });
+    return { ...data, places, sections: { summary: true }, placesOffset: 0 };
+  }
+
+  if (part === 'places') {
+    const data = await getRequestData(ctx, id, {
+      loadLegend: false,
+      loadInformationalForms: false,
+      placesRange: { offset, limit: PDF_PART_PLACES },
+    });
+    return { ...data, sections: { places: true }, placesOffset: offset };
+  }
+
+  if (part === 'informational') {
+    const data = await getRequestData(ctx, id, { loadPlaces: false, loadLegend: false });
+    return {
+      ...data,
+      places: [] as typeof data.places,
+      sections: { informational: true },
+      placesOffset: 0,
+    };
+  }
+
+  const data = await getRequestData(ctx, id);
+  return {
+    ...data,
+    sections: { summary: true, places: true, informational: true },
+    placesOffset: 0,
+  };
 }
 
 @Service({
@@ -439,6 +485,8 @@ export default class JobsRequestsService extends moleculer.Service {
       },
       secret: 'string',
       skey: 'string',
+      part: { type: 'enum', values: REQUEST_PDF_PARTS, optional: true },
+      offset: { type: 'number', convert: true, integer: true, min: 0, optional: true },
     },
     rest: 'GET /:id/html',
     auth: AuthType.PUBLIC,
@@ -446,13 +494,13 @@ export default class JobsRequestsService extends moleculer.Service {
   })
   async getRequestHtml(
     ctx: Context<
-      { id: number; secret: string; skey: string },
+      { id: number; secret: string; skey: string; part?: RequestPdfPart; offset?: number },
       { $responseType: string; $responseHeaders: any }
     >,
   ) {
     ctx.meta.$responseType = 'text/html';
 
-    const { id, secret, skey: screenshotsRedisKey } = ctx.params;
+    const { id, secret, skey: screenshotsRedisKey, part, offset } = ctx.params;
 
     const request: Request = await ctx.call('requests.resolve', { id });
 
@@ -461,7 +509,7 @@ export default class JobsRequestsService extends moleculer.Service {
       return throwNotFoundError('Invalid secret!');
     }
 
-    const requestData = await getRequestData(ctx, id);
+    const requestData = await getRequestPdfData(ctx, id, part, offset);
 
     let screenshotsByHash: any = {};
 
@@ -470,12 +518,14 @@ export default class JobsRequestsService extends moleculer.Service {
     }
 
     // set screenshots for places
-    requestData?.places.forEach((p) => {
-      p.screenshot = screenshotsByHash[placeScreenshotKey(p.id)] || '';
-    });
+    if (requestData.sections.places) {
+      requestData.places.forEach((p: { id: number; screenshot: string }) => {
+        p.screenshot = screenshotsByHash[placeScreenshotKey(p.id)] || '';
+      });
+    }
 
     // set screenshots for informational forms
-    Object.entries(requestData?.informationalForms).forEach(([key, value]) => {
+    Object.entries(requestData.informationalForms || {}).forEach(([key, value]) => {
       requestData.informationalForms[key].screenshot = screenshotsByHash[value.hash] || '';
     });
 
