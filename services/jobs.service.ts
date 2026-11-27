@@ -1,12 +1,15 @@
 'use strict';
 
 import moleculer, { Context } from 'moleculer';
-import { Action, Service } from 'moleculer-decorators';
+import { Action, Method, Service } from 'moleculer-decorators';
 import moment from 'moment';
+import { Readable } from 'stream';
 import BullMqMixin from '../mixins/bullmq.mixin';
 import { toReadableStream } from '../utils/functions';
 
 const screenshotConcurrency = Number.parseInt(process.env.SCREENSHOT_CONCURRENCY || '', 10);
+const SCREENSHOT_FOLDER = 'temp/screenshots';
+const SCREENSHOT_REUSE_DAYS = 5;
 
 @Service({
   name: 'jobs',
@@ -49,26 +52,7 @@ export default class JobsService extends moleculer.Service {
     const { url, hash, data, waitFor } = ctx.params;
     const { job } = ctx.locals;
 
-    const folder = 'temp/screenshots';
-
-    async function getHashedFileUrl() {
-      if (!hash) return;
-
-      const objectName = `${folder}/${hash}.jpeg`;
-      const fileData: any = await ctx.call('minio.fileStat', {
-        objectName,
-      });
-
-      if (!fileData?.exists) return;
-
-      const uploadedBeforeDays = moment().diff(moment(fileData.lastModified), 'days');
-
-      if (uploadedBeforeDays > 5) return;
-
-      return fileData.presignedUrl;
-    }
-
-    let screenshotUrl = await getHashedFileUrl();
+    let screenshotUrl = await this.cachedScreenshotUrl(ctx, hash);
 
     job.updateProgress(50);
 
@@ -79,23 +63,9 @@ export default class JobsService extends moleculer.Service {
         stream: true,
       });
 
-      await ctx.call(
-        'minio.uploadFile',
-        {
-          payload: toReadableStream(screenshot),
-          folder,
-          name: hash,
-          isPrivate: true,
-        },
-        {
-          meta: {
-            mimetype: 'image/jpeg',
-            filename: 'screenshot.jpeg',
-          },
-        },
-      );
+      await this.uploadScreenshot(ctx, toReadableStream(screenshot), hash);
 
-      screenshotUrl = await getHashedFileUrl();
+      screenshotUrl = await this.cachedScreenshotUrl(ctx, hash);
       if (!screenshotUrl) {
         throw new Error('Screenshot is emtpy');
       }
@@ -109,5 +79,85 @@ export default class JobsService extends moleculer.Service {
       hash,
       data: data || {},
     };
+  }
+
+  @Action({
+    queue: true,
+    params: {
+      url: 'string',
+      places: {
+        type: 'array',
+        min: 1,
+        items: { type: 'object', props: { id: 'number', hash: 'string' } },
+      },
+    },
+    timeout: 0,
+  })
+  async saveScreenshots(
+    ctx: Context<{ url: string; places: Array<{ id: number; hash: string }> }>,
+  ): Promise<Array<{ hash: string; url: string }>> {
+    const { url, places } = ctx.params;
+
+    const cached = await Promise.all(places.map(({ hash }) => this.cachedScreenshotUrl(ctx, hash)));
+    const missing = places.filter((_, index) => !cached[index]);
+
+    if (missing.length) {
+      const { images } = await ctx.call<{ images: string[] }, { url: string; items: object[] }>(
+        'tools.makeScreenshots',
+        {
+          url: `${url}&batch=1&place=${missing[0].id}`,
+          items: missing.map(({ id }) => ({ place: id })),
+        },
+      );
+
+      for (const [index, { hash }] of missing.entries()) {
+        await this.uploadScreenshot(ctx, Readable.from(Buffer.from(images[index], 'base64')), hash);
+      }
+    }
+
+    ctx.locals.job?.updateProgress(100);
+
+    return Promise.all(
+      places.map(async ({ hash }, index) => {
+        const screenshotUrl = cached[index] || (await this.cachedScreenshotUrl(ctx, hash));
+        if (!screenshotUrl) throw new Error(`Screenshot ${hash} is empty`);
+        return { hash, url: screenshotUrl };
+      }),
+    );
+  }
+
+  @Method
+  async cachedScreenshotUrl(ctx: Context, hash: string): Promise<string | undefined> {
+    if (!hash) return;
+
+    const fileData: { exists?: boolean; lastModified?: Date; presignedUrl?: string } =
+      await ctx.call('minio.fileStat', { objectName: `${SCREENSHOT_FOLDER}/${hash}.jpeg` });
+
+    if (!fileData?.exists) return;
+
+    const uploadedBeforeDays = moment().diff(moment(fileData.lastModified), 'days');
+
+    if (uploadedBeforeDays > SCREENSHOT_REUSE_DAYS) return;
+
+    return fileData.presignedUrl;
+  }
+
+  @Method
+  uploadScreenshot(ctx: Context, payload: NodeJS.ReadableStream, hash: string) {
+    return ctx.call(
+      'minio.uploadFile',
+      {
+        payload,
+        folder: SCREENSHOT_FOLDER,
+        name: hash,
+        isPrivate: true,
+      },
+      {
+        meta: {
+          mimetype: 'image/jpeg',
+          filename: 'screenshot.jpeg',
+        },
+      },
+    );
   }
 }

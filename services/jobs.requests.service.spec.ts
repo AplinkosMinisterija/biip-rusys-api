@@ -1,23 +1,20 @@
 jest.mock('../utils/pdf/requests', () => ({
-  getRequestData: jest.fn().mockResolvedValue({
-    id: 7,
-    previewScreenshotHash: 'preview',
-    places: [{ id: 1, hash: 'place-1' }],
-    informationalForms: { 3: { hash: 'forms-3', forms: [{ id: 30 }] } },
-  }),
+  getRequestData: jest.fn(),
   getMapsSearchParams: jest.fn().mockResolvedValue(new URLSearchParams()),
 }));
 
-const addedFlows: Array<{ children: Array<{ opts: object }> }> = [];
+type FlowChild = { name: string; data: { params: Record<string, unknown> }; opts: object };
+const addedFlows: Array<{ children: FlowChild[] }> = [];
 jest.mock('bullmq', () => ({
   ...jest.requireActual('bullmq'),
   FlowProducer: jest.fn().mockImplementation(() => ({
-    add: (tree: { children: Array<{ opts: object }> }) => addedFlows.push(tree),
+    add: (tree: { children: FlowChild[] }) => addedFlows.push(tree),
   })),
 }));
 
 import { Context, ServiceBroker } from 'moleculer';
-import JobsRequestsService from './jobs.requests.service';
+import { getRequestData } from '../utils/pdf/requests';
+import JobsRequestsService, { toScreenshotsByHash } from './jobs.requests.service';
 
 type InitiatePdfGenerate = (this: unknown, ctx: Context<{ id: number }>) => Promise<unknown>;
 
@@ -25,24 +22,68 @@ const { initiatePdfGenerate } = JobsRequestsService.prototype as unknown as {
   initiatePdfGenerate: InitiatePdfGenerate;
 };
 
+const childrenFor = async (placeCount: number) => {
+  (getRequestData as jest.Mock).mockResolvedValue({
+    id: 7,
+    previewScreenshotHash: 'preview',
+    places: Array.from({ length: placeCount }, (_, index) => ({
+      id: index + 1,
+      hash: `place-${index + 1}`,
+    })),
+    informationalForms: { 3: { hash: 'forms-3', forms: [{ id: 30 }] } },
+  });
+  const broker = new ServiceBroker({ logger: false });
+  // The mixin only reads the connection options here; nothing connects until the broker starts.
+  Object.assign(broker, { cacher: { client: { options: {} } } });
+  const service = broker.createService(JobsRequestsService);
+  addedFlows.length = 0;
+
+  await initiatePdfGenerate.call(
+    service,
+    Context.create(broker, null, { id: 7 }) as Context<{
+      id: number;
+    }>,
+  );
+
+  return addedFlows[0].children;
+};
+
 describe('initiatePdfGenerate', () => {
   it('gives every screenshot three attempts with a growing pause', async () => {
-    const broker = new ServiceBroker({ logger: false });
-    // The mixin only reads the connection options here; nothing connects until the broker starts.
-    Object.assign(broker, { cacher: { client: { options: {} } } });
-    const service = broker.createService(JobsRequestsService);
-    const ctx = Context.create(broker, null, { id: 7 });
+    const children = await childrenFor(1);
 
-    await initiatePdfGenerate.call(service, ctx as Context<{ id: number }>);
-
-    const childOptions = addedFlows[0].children.map(({ opts }) => opts);
-    expect(childOptions).toHaveLength(3);
-    childOptions.forEach((opts) =>
+    expect(children).toHaveLength(3);
+    children.forEach(({ opts }) =>
       expect(opts).toEqual({
         attempts: 3,
         backoff: { type: 'exponential', delay: 2000 },
         removeDependencyOnFailure: true,
       }),
     );
+  });
+
+  it('sends the places in chunks of 25', async () => {
+    const children = await childrenFor(60);
+
+    const chunks = children.filter(({ name }) => name === 'saveScreenshots');
+    expect(chunks.map(({ data }) => (data.params.places as unknown[]).length)).toEqual([
+      25, 25, 10,
+    ]);
+    expect(chunks[0].data.params.places).toContainEqual({ id: 1, hash: 'place-1' });
+    expect(children.filter(({ name }) => name === 'saveScreenshot')).toHaveLength(2);
+  });
+});
+
+describe('toScreenshotsByHash', () => {
+  it('reads both single and chunked screenshot results', () => {
+    expect(
+      toScreenshotsByHash([
+        { hash: 'a', url: '1' },
+        [
+          { hash: 'b', url: '2' },
+          { hash: 'c', url: '3' },
+        ],
+      ]),
+    ).toEqual({ a: '1', b: '2', c: '3' });
   });
 });

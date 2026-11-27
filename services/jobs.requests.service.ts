@@ -1,5 +1,6 @@
 'use strict';
 
+import _ from 'lodash';
 import moleculer, { Context } from 'moleculer';
 import { Action, Service } from 'moleculer-decorators';
 import moment from 'moment';
@@ -27,6 +28,23 @@ export function getRequestSecret(request: Request) {
     process.env.JWT_MAPS_SECRET,
   );
 }
+const PLACE_SCREENSHOT_CHUNK = 25;
+
+// BullMQ reads rdof and retries from each child's own options; without rdof a failed child strands the parent.
+const SCREENSHOT_JOB_OPTIONS = {
+  removeDependencyOnFailure: true,
+  attempts: 3,
+  backoff: { type: 'exponential', delay: 2000 },
+};
+
+export function toScreenshotsByHash(values: unknown[]): Record<string, string> {
+  const byHash: Record<string, string> = {};
+  for (const { hash, url } of values.flat() as Array<{ hash: string; url: string }>) {
+    byHash[hash] = url;
+  }
+  return byHash;
+}
+
 @Service({
   name: 'jobs.requests',
   mixins: [BullMqMixin],
@@ -59,13 +77,7 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const childrenValues = await job.getChildrenValues();
 
-    const screenshotsByHash: any = Object.values(childrenValues).reduce(
-      (acc: any, item: any) => ({
-        ...acc,
-        [item.hash]: item.url,
-      }),
-      {},
-    );
+    const screenshotsByHash = toScreenshotsByHash(Object.values(childrenValues));
 
     const requestData = await getRequestData(ctx, id);
 
@@ -321,16 +333,7 @@ export default class JobsRequestsService extends moleculer.Service {
     });
     params.delete('request');
 
-    // add all places
-    requestData?.places.forEach((place) => {
-      params.set('place', `${place.id}`);
-      data.push({
-        url: getUrl(params),
-        hash: place.hash,
-      });
-    });
-
-    params.delete('place');
+    const placesUrl = getUrl(params);
 
     // add all informational forms by species
     Object.values(requestData?.informationalForms).forEach((item) => {
@@ -347,20 +350,20 @@ export default class JobsRequestsService extends moleculer.Service {
       });
     });
 
-    const childrenJobs = data.map((item) => ({
-      params: { ...item, waitFor: '#image-canvas-0' },
-      name: 'jobs',
-      action: 'saveScreenshot',
-      // BullMQ reads `rdof` from the failing child's own options, not from the
-      // parent's. On the parent it is a no-op and a failed screenshot leaves
-      // `generateAndSavePdf` in `waiting-children` forever.
-      // A child takes the caller's job settings unless it carries its own.
-      options: {
-        removeDependencyOnFailure: true,
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 2000 },
-      },
-    }));
+    const childrenJobs = [
+      ...data.map((item) => ({
+        params: { ...item, waitFor: '#image-canvas-0' },
+        name: 'jobs',
+        action: 'saveScreenshot',
+        options: SCREENSHOT_JOB_OPTIONS,
+      })),
+      ..._.chunk(requestData?.places, PLACE_SCREENSHOT_CHUNK).map((places) => ({
+        params: { url: placesUrl, places: places.map(({ id, hash }) => ({ id, hash })) },
+        name: 'jobs',
+        action: 'saveScreenshots',
+        options: SCREENSHOT_JOB_OPTIONS,
+      })),
+    ];
 
     return this.flow(ctx, 'jobs.requests', 'generateAndSavePdf', { id }, childrenJobs);
   }
