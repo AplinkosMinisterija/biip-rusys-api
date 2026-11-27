@@ -29,7 +29,7 @@ import { RequestHistoryTypes } from './requests.histories.service';
 import { Tenant } from './tenants.service';
 import { User, USERS_DEFAULT_SCOPES, UserType } from './users.service';
 
-import { getFeatureCollection } from 'geojsonjs';
+import { Geometry, getFeatureCollection } from 'geojsonjs';
 import PostgisMixin, { GeometryType } from 'moleculer-postgis';
 import moment from 'moment';
 import {
@@ -769,20 +769,18 @@ export default class RequestsService extends moleculer.Service {
 
     if (!result || !result?.length) return [];
 
-    const mapByPlace = result
-      .reduce((acc, data) => [...acc, ...data], [])
-      .reduce((acc: any, item: any) => ({ ...acc, [item.id]: item.geom }), {});
+    const byPlace = new Map<number, { geom: Geometry; geomHash: string }>();
+    for (const row of result.flat() as Array<{ id: number; geom: Geometry; geomHash: string }>) {
+      byPlace.set(row.id, { geom: row.geom, geomHash: row.geomHash });
+    }
 
-    return Object.keys(mapByPlace).reduce(
-      (acc: any[], key: string) => [
-        ...acc,
-        {
-          placeId: Number(key),
-          geom: getFeatureCollection(mapByPlace[key]),
-        },
-      ],
-      [],
-    );
+    return [...byPlace.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([placeId, { geom, geomHash }]) => ({
+        placeId,
+        geom: getFeatureCollection(geom),
+        geomHash,
+      }));
   }
 
   @Action({

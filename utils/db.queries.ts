@@ -115,7 +115,7 @@ export function getPlacesByRequestIds(
   const placesTable = 'places';
 
   const query = knex
-    .select(`${placesTable}.id`)
+    .select(`${placesTable}.id`, knex.raw(`md5(ST_AsBinary(${placesTable}.geom)) as geom_hash`))
     .from(requestsTable)
     .whereIn(`${requestsTable}.id`, ids)
     .where(knex.raw(`${placesTable}.species_id in ('${species.join("','")}')`))

@@ -1,0 +1,6 @@
+import { toMD5Hash } from './functions';
+
+// A place map is drawn from the place's current geometry alone, so it can be reused until that changes.
+export function placeScreenshotHash(placeId: number, geomHash: string) {
+  return toMD5Hash(`place=${placeId}&geom=${geomHash}`);
+}

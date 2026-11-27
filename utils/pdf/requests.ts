@@ -21,6 +21,7 @@ import { Taxonomy } from '../../services/taxonomies.service';
 import { TaxonomySpeciesType } from '../../services/taxonomies.species.service';
 import { getFormsByDateAndPlaceIds } from '../db.queries';
 import { toMD5Hash } from '../functions';
+import { placeScreenshotHash } from '../screenshots';
 import { buildClassifiers, RequestClassifiers, speciesClassifiers } from './classifiers';
 import _ from 'lodash';
 
@@ -185,21 +186,24 @@ export async function getPlaces(
   },
 ) {
   const date = formatDate(opts.date);
-  const placesData: Array<{ placeId: number; geom: FeatureCollection }> = await ctx.call(
-    'requests.getPlacesByRequest',
-    {
-      id: requestId,
-      date,
-      limit: opts.limit,
-      offset: opts.offset,
-    },
-    { timeout: 0 },
-  );
+  const placesData: Array<{ placeId: number; geom: FeatureCollection; geomHash: string }> =
+    await ctx.call(
+      'requests.getPlacesByRequest',
+      {
+        id: requestId,
+        date,
+        limit: opts.limit,
+        offset: opts.offset,
+      },
+      { timeout: 0 },
+    );
 
   const placesGeomByPlaceId: any = placesData.reduce(
     (acc, item) => ({ ...acc, [item.placeId]: item.geom }),
     {},
   );
+
+  const geomHashByPlaceId = new Map(placesData.map((item) => [item.placeId, item.geomHash]));
 
   const placesIds = placesData.map((i) => i.placeId);
   const places: Place[] = await ctx.call('places.find', {
@@ -233,7 +237,7 @@ export async function getPlaces(
         placeStatusTranslate: PlaceStatusTranslates[p.status],
         placeCreatedAt: formatDate(p.createdAt),
         screenshot: '',
-        hash: toMD5Hash(`place=${p.id}`),
+        hash: placeScreenshotHash(p.id, geomHashByPlaceId.get(p.id)),
         hasEvolution: placeForms.some((f) => !!f.evolution),
         hasArea: placeForms.some((f) => !!f.area),
         hasActivity: placeForms.some((f) => !!f.activity),
