@@ -154,8 +154,15 @@ render from: adding a member makes a new checkbox appear in `biip-rusys-web` and
   (`utils/pdf/order.ts › inSnapshotOrder`). A place that left the request since then fails the
   part, and the job retries with a new snapshot. Both keys get `PDF_SNAPSHOT_TTL` (24 h), because
   the cacher's default of 1 hour runs out in the middle of a large print, and are deleted at the end.
-- **A place approved while the screenshots ran has no map yet;** `photographLatePlaces` takes it
-  when printing starts instead of failing the PDF as `Empty screenshots`.
+- **What was approved while the screenshots ran has no map yet;** `photographLateMaps` takes those
+  places and single-observation groups when printing starts instead of failing the PDF as
+  `Empty screenshots`. Above `LATE_PLACES_LIMIT` (250) missing places it does not try: that many
+  means the screenshot jobs failed, and photographing them inline would hold the job for hours.
+  During a print, `getRequestHtml` throws on a place or group with no map rather than print a
+  blank one, so a group approved mid-print fails the part and the retry photographs it.
+- **Each print attempt gets its own snapshot key** (`randomUUID`). A key made from the request id
+  and the second let two clicks share it, and one print's cleanup deleted the other's snapshot.
+  Removing the keys is best effort: they expire in 24 h, and a failure must not redo a saved PDF.
 - **Only place maps are reused,** keyed by what QGIS draws: the geometry in
   `places_with_taxonomies`, or `undrawn` when the sris/inva layer filter (`deleted_at`,
   `relevant_forms_count > 0`, `species_is_hidden`) hides the place. The overview and informational
@@ -163,7 +170,7 @@ render from: adding a member makes a new checkbox appear in `biip-rusys-web` and
   fresh.
 - **biip-tools refuses to print a page that answered with an error.** Chrome prints a 404 or 500
   like any page, so a failing `getRequestHtml` was saved as the extract. The part checks above
-  rely on this.
+  rely on this, so biip-tools must be released before this rusys-api in every environment.
 - **Observations of one day are listed by form id** (`compareFormsForPdf`); the query returns
   them in no fixed order, so two prints of the same request used to disagree.
 - A part numbers its places from `placesOffset + 1`, and only the part at offset 0 prints the
