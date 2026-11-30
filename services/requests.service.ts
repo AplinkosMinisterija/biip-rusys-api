@@ -745,15 +745,26 @@ export default class RequestsService extends moleculer.Service {
       },
       limit: 'number|convert|optional',
       offset: 'number|convert|optional',
+      pdfOrder: 'boolean|optional',
+      placeIds: { type: 'array', items: 'number', optional: true },
+      refsOnly: 'boolean|optional',
     },
     // cache: {
     //   keys: ['id', 'date'],
     // },
   })
   async getPlacesByRequest(
-    ctx: Context<{ id: number | number[]; date: string; offset?: number; limit?: number }>,
+    ctx: Context<{
+      id: number | number[];
+      date: string;
+      offset?: number;
+      limit?: number;
+      pdfOrder?: boolean;
+      placeIds?: number[];
+      refsOnly?: boolean;
+    }>,
   ) {
-    const { id, date, limit, offset } = ctx.params;
+    const { id, date, limit, offset, pdfOrder, placeIds, refsOnly } = ctx.params;
     const ids = Array.isArray(id) ? id : [id];
 
     const requests: Request[] = await ctx.call('requests.resolve', {
@@ -763,24 +774,29 @@ export default class RequestsService extends moleculer.Service {
 
     const result = await Promise.all(
       requests.map((request) =>
-        getPlacesByRequestIds([request.id], request.inheritedSpecies, date, { limit, offset }),
+        getPlacesByRequestIds([request.id], request.inheritedSpecies, date, {
+          limit,
+          offset,
+          pdfOrder,
+          placeIds,
+          refsOnly,
+        }),
       ),
     );
 
     if (!result || !result?.length) return [];
 
-    const byPlace = new Map<number, { geom: Geometry; geomHash: string }>();
-    for (const row of result.flat() as Array<{ id: number; geom: Geometry; geomHash: string }>) {
+    const byPlace = new Map<number, { geom?: Geometry; geomHash: string }>();
+    for (const row of result.flat() as Array<{ id: number; geom?: Geometry; geomHash: string }>) {
       byPlace.set(row.id, { geom: row.geom, geomHash: row.geomHash });
     }
 
-    return [...byPlace.entries()]
-      .sort(([a], [b]) => a - b)
-      .map(([placeId, { geom, geomHash }]) => ({
-        placeId,
-        geom: getFeatureCollection(geom),
-        geomHash,
-      }));
+    const entries = [...byPlace.entries()];
+    if (!pdfOrder) entries.sort(([a], [b]) => a - b);
+
+    return entries.map(([placeId, { geom, geomHash }]) =>
+      refsOnly ? { placeId, geomHash } : { placeId, geom: getFeatureCollection(geom), geomHash },
+    );
   }
 
   @Action({
@@ -831,20 +847,15 @@ export default class RequestsService extends moleculer.Service {
 
     if (!result || !result?.length) return [];
 
-    const mapByForm = result
-      .reduce((acc, data) => [...acc, ...data], [])
-      .reduce((acc: any, item: any) => ({ ...acc, [item.id]: item.geom }), {});
+    // Spreading the whole object and array per form was quadratic: 35k forms took minutes.
+    const geomByForm = new Map<number, Geometry>();
+    for (const item of result.flat() as Array<{ id: number; geom: Geometry }>) {
+      geomByForm.set(item.id, item.geom);
+    }
 
-    return Object.keys(mapByForm).reduce(
-      (acc: any[], key: string) => [
-        ...acc,
-        {
-          formId: Number(key),
-          geom: getFeatureCollection(mapByForm[key]),
-        },
-      ],
-      [],
-    );
+    return [...geomByForm.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([formId, geom]) => ({ formId, geom: getFeatureCollection(geom) }));
   }
 
   @Action({

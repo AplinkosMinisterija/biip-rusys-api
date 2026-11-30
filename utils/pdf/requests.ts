@@ -23,6 +23,7 @@ import { getFormsByDateAndPlaceIds } from '../db.queries';
 import { toMD5Hash } from '../functions';
 import { placeScreenshotHash } from '../screenshots';
 import { buildClassifiers, RequestClassifiers, speciesClassifiers } from './classifiers';
+import { compareFormsForPdf, comparePlacesForPdf, inSnapshotOrder } from './order';
 import _ from 'lodash';
 
 const dateFormat = 'YYYY-MM-DD';
@@ -183,6 +184,7 @@ export async function getPlaces(
     translatesAndFormTypes?: RequestClassifiers;
     limit?: number;
     offset?: number;
+    placeIds?: number[];
   },
 ) {
   const date = formatDate(opts.date);
@@ -194,14 +196,12 @@ export async function getPlaces(
         date,
         limit: opts.limit,
         offset: opts.offset,
+        placeIds: opts.placeIds,
       },
       { timeout: 0 },
     );
 
-  const placesGeomByPlaceId: any = placesData.reduce(
-    (acc, item) => ({ ...acc, [item.placeId]: item.geom }),
-    {},
-  );
+  const placesGeomByPlaceId = new Map(placesData.map((item) => [item.placeId, item.geom]));
 
   const geomHashByPlaceId = new Map(placesData.map((item) => [item.placeId, item.geomHash]));
 
@@ -217,44 +217,40 @@ export async function getPlaces(
 
   const placesForms: any[] = await getFormsByDateAndPlaceIds(placesIds, date);
 
-  const mappedPlaces = (places || [])
-    .map((p) => {
-      const placeForms = placesForms
-        .filter((i) => i.placeId === p.id)
-        .map((item) => {
-          item.geom = getFeatureCollection(item.geom);
-          return item;
-        });
+  const mappedPlaces = (places || []).map((p) => {
+    const placeForms = placesForms
+      .filter((i) => i.placeId === p.id)
+      .map((item) => {
+        item.geom = getFeatureCollection(item.geom);
+        return item;
+      });
 
-      return {
-        id: p.id,
-        species: p.species as number,
-        placeCode: p.code,
-        placeLastObservedAt: formatDate(moment.max(placeForms.map((f) => moment(f.observedAt)))),
-        placeFirstObservedAt: formatDate(moment.min(placeForms.map((f) => moment(f.observedAt)))),
-        placeArea: p.area,
-        placeAreaText: formatAreaText(p.area),
-        placeStatusTranslate: PlaceStatusTranslates[p.status],
-        placeCreatedAt: formatDate(p.createdAt),
-        screenshot: '',
-        hash: placeScreenshotHash(p.id, geomHashByPlaceId.get(p.id)),
-        hasEvolution: placeForms.some((f) => !!f.evolution),
-        hasArea: placeForms.some((f) => !!f.area),
-        hasActivity: placeForms.some((f) => !!f.activity),
-        coordinates: getGeometryWithTranslates(placesGeomByPlaceId[p.id]),
-        geom: placesGeomByPlaceId[p.id],
-        forms: placeForms
-          .map((f) => getFormData(f, opts.translatesAndFormTypes))
-          .sort((f1: any, f2: any) => {
-            return moment(f2.observedAt).diff(moment(f1.observedAt));
-          }),
-      };
-    })
-    .sort((p1: any, p2: any) => {
-      return moment(p2.placeLastObservedAt).diff(moment(p1.placeLastObservedAt));
-    });
+    return {
+      id: p.id,
+      species: p.species as number,
+      placeCode: p.code,
+      placeLastObservedAt: formatDate(moment.max(placeForms.map((f) => moment(f.observedAt)))),
+      placeFirstObservedAt: formatDate(moment.min(placeForms.map((f) => moment(f.observedAt)))),
+      placeArea: p.area,
+      placeAreaText: formatAreaText(p.area),
+      placeStatusTranslate: PlaceStatusTranslates[p.status],
+      placeCreatedAt: formatDate(p.createdAt),
+      screenshot: '',
+      hash: placeScreenshotHash(p.id, geomHashByPlaceId.get(p.id)),
+      hasEvolution: placeForms.some((f) => !!f.evolution),
+      hasArea: placeForms.some((f) => !!f.area),
+      hasActivity: placeForms.some((f) => !!f.activity),
+      coordinates: getGeometryWithTranslates(placesGeomByPlaceId.get(p.id)),
+      geom: placesGeomByPlaceId.get(p.id),
+      forms: placeForms
+        .map((f) => getFormData(f, opts.translatesAndFormTypes))
+        .sort(compareFormsForPdf),
+    };
+  });
 
-  return mappedPlaces;
+  return opts.placeIds
+    ? inSnapshotOrder(mappedPlaces, opts.placeIds)
+    : mappedPlaces.sort(comparePlacesForPdf);
 }
 
 export async function getInformationalForms(
@@ -277,10 +273,8 @@ export async function getInformationalForms(
     limit: opts.limit,
   });
 
-  const formsGeomByFormId: any = informationalForms.reduce(
-    (acc, item) => ({ ...acc, [item.formId]: item.geom }),
-    {},
-  );
+  // A spread per form copied the whole object each time: 35k forms took minutes.
+  const formsGeomByFormId = new Map(informationalForms.map((item) => [item.formId, item.geom]));
 
   const entities: Form[] = await ctx.call('forms.find', {
     query: {
@@ -306,8 +300,8 @@ export async function getInformationalForms(
 
     item.forms.push({
       ...getFormData(form, opts.translatesAndFormTypes),
-      coordinates: getGeometryWithTranslates(formsGeomByFormId[form.id]),
-      geom: formsGeomByFormId[form.id],
+      coordinates: getGeometryWithTranslates(formsGeomByFormId.get(form.id)),
+      geom: formsGeomByFormId.get(form.id),
       species: form.species,
     });
     item.hasActivity = item.hasActivity || !!form.activity;
@@ -328,12 +322,49 @@ export async function getInformationalForms(
     const formsIds = mappedForms[speciesId].forms.map((f: any) => f.id).sort();
     mappedForms[speciesId].hash = toMD5Hash(`informationalForms=${formsIds.sort().join(',')}`);
 
-    mappedForms[speciesId].forms = mappedForms[speciesId].forms.sort((f1: any, f2: any) => {
-      return moment(f2.observedAt).diff(moment(f1.observedAt));
-    });
+    mappedForms[speciesId].forms = mappedForms[speciesId].forms.sort(compareFormsForPdf);
   }
 
   return mappedForms;
+}
+
+export const PDF_PART_PLACES = 400;
+export const REQUEST_PDF_PARTS = ['summary', 'places', 'informational'] as const;
+export type RequestPdfPart = typeof REQUEST_PDF_PARTS[number];
+
+// One query, so the list is one moment's: the parts of a print all take their places from it.
+export async function getPlaceScreenshotRefs(ctx: Context, requestId: number, date: string) {
+  const refs: Array<{ placeId: number; geomHash: string }> = await ctx.call(
+    'requests.getPlacesByRequest',
+    { id: requestId, date: formatDate(date), pdfOrder: true, refsOnly: true },
+    { timeout: 0 },
+  );
+  return refs.map((p) => ({ id: p.placeId, hash: placeScreenshotHash(p.placeId, p.geomHash) }));
+}
+
+export async function getPlaceTableRows(
+  ctx: Context,
+  requestId: number,
+  opts: { date: string; translatesAndFormTypes?: RequestClassifiers; placeIds: number[] },
+) {
+  const rows: Array<{
+    placeCode: string;
+    placeAreaText: string;
+    placeLastObservedAt: string;
+    species: number;
+  }> = [];
+  for (const placeIds of _.chunk(opts.placeIds, PDF_PART_PLACES)) {
+    const page = await getPlaces(ctx, requestId, { ...opts, placeIds });
+    rows.push(
+      ...page.map(({ placeCode, placeAreaText, placeLastObservedAt, species }) => ({
+        placeCode,
+        placeAreaText,
+        placeLastObservedAt,
+        species,
+      })),
+    );
+  }
+  return rows;
 }
 
 export async function getRequestData(
@@ -343,6 +374,7 @@ export async function getRequestData(
     loadLegend?: boolean;
     loadPlaces?: boolean;
     loadInformationalForms?: boolean;
+    placeIds?: number[];
   } = {},
 ) {
   opts = _.merge({}, { loadLegend: true, loadPlaces: true, loadInformationalForms: true }, opts);
@@ -364,7 +396,11 @@ export async function getRequestData(
 
   let places, informationalForms;
   if (opts.loadPlaces) {
-    places = await getPlaces(ctx, id, { date: requestDate, translatesAndFormTypes });
+    places = await getPlaces(ctx, id, {
+      date: requestDate,
+      translatesAndFormTypes,
+      placeIds: opts.placeIds,
+    });
   }
   if (opts.loadInformationalForms) {
     informationalForms = await getInformationalForms(ctx, id, {

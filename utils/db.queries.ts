@@ -108,18 +108,22 @@ export function getPlacesByRequestIds(
   opts?: {
     limit?: number;
     offset?: number;
+    pdfOrder?: boolean;
+    placeIds?: number[];
+    refsOnly?: boolean;
   },
 ) {
   const knex = getAdapter();
   const requestsTable = 'requests';
   const placesTable = 'places';
+  const endOfDate = date && moment(date).endOf('day').format();
 
   const query = knex
     .select(
       `${placesTable}.id`,
-      // QGIS draws a place from this view, which is refreshed only after places.geom is written.
+      // What QGIS draws: this view, refreshed after places.geom, filtered as the sris and inva layers filter it.
       knex.raw(
-        `coalesce((select md5(ST_AsBinary(drawn.geom)) from places_with_taxonomies drawn where drawn.id = ${placesTable}.id), md5(ST_AsBinary(${placesTable}.geom))) as geom_hash`,
+        `coalesce((select md5(ST_AsBinary(drawn.geom)) from places_with_taxonomies drawn where drawn.id = ${placesTable}.id and drawn.deleted_at is null and drawn.relevant_forms_count > 0 and drawn.species_is_hidden is not true), 'undrawn') as geom_hash`,
       ),
     )
     .from(requestsTable)
@@ -165,6 +169,8 @@ export function getPlacesByRequestIds(
             .orderBy(`${placeHistoryTable}.placeId`)
             .orderBy(`${placeHistoryTable}.createdAt`, 'desc')
             .as('items');
+          // Postgres does not push the outer id filter through DISTINCT ON, so each chunk scanned every history.
+          if (opts?.placeIds) this.whereIn(`${placeHistoryTable}.placeId`, opts.placeIds);
         })
         .as(matchesTable);
     }
@@ -175,10 +181,32 @@ export function getPlacesByRequestIds(
       .join(placesTable, `${matchesTable}.placeId`, `${placesTable}.id`);
   }
 
-  if (opts?.offset) query.offset(opts.offset);
-  if (opts?.limit) query.limit(opts.limit);
+  if (opts?.placeIds) query.whereIn(`${placesTable}.id`, opts.placeIds);
 
-  return query;
+  const paged = opts?.pdfOrder && endOfDate ? inPdfOrder(query, endOfDate, opts.refsOnly) : query;
+
+  if (opts?.offset) paged.offset(opts.offset);
+  if (opts?.limit) paged.limit(opts.limit);
+
+  return paged;
+}
+
+// Same order as utils/pdf/order.ts › comparePlacesForPdf; a place with no relevant form sorts as observed today.
+function inPdfOrder(query: Knex.QueryBuilder, endOfDate: string, refsOnly = false) {
+  const knex = getAdapter();
+  const lastObserved = knex('approved_forms')
+    .select('place_id', knex.raw(`max((observed_at at time zone 'Europe/Vilnius')::date) as day`))
+    .whereRaw(queryBooleanPlain('isRelevant', true))
+    .where('created_at', '<=', endOfDate)
+    .groupBy('place_id')
+    .as('last_observed');
+
+  return knex
+    .select(refsOnly ? ['matched.id', 'matched.geom_hash'] : 'matched.*')
+    .from(query.clearOrder().as('matched'))
+    .leftJoin(lastObserved, 'last_observed.place_id', 'matched.id')
+    .orderByRaw('last_observed.day desc nulls first')
+    .orderBy('matched.id', 'asc');
 }
 
 export function getFormsByDateAndPlaceIds(ids: number[], date: string) {

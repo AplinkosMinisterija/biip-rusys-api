@@ -19,13 +19,21 @@ describe('tools service', () => {
   let broker: ServiceBroker;
   let received: { body: string; path?: string; method?: string };
   let respond: (res: ServerResponse) => void;
+  const sentBodies: Array<Record<string, unknown>> = [];
 
   beforeAll(async () => {
     server = createServer((req, res) => {
       received.method = req.method;
       received.path = req.url;
-      req.on('data', (chunk) => (received.body += chunk));
-      req.on('end', () => respond(res));
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+        received.body += chunk;
+      });
+      req.on('end', () => {
+        sentBodies.push(body ? JSON.parse(body) : {});
+        respond(res);
+      });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     process.env.TOOLS_HOST = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -55,19 +63,31 @@ describe('tools service', () => {
     broker.call(action, params, { timeout: 0 }) as Promise<NodeJS.ReadableStream>;
 
   describe('makeScreenshot', () => {
-    // makeScreenshot uses the global fetch, which jest's node environment does not provide.
-    afterAll(() => {
-      delete (global as { fetch?: typeof fetch }).fetch;
+    it('posts the map url in the body, so a map of thousands of forms fits', async () => {
+      const ids = Array.from({ length: 3000 }, (_, index) => 100000 + index);
+      const url = `http://maps.test/rusys?informationalForm=${encodeURIComponent(
+        JSON.stringify({ $in: ids }),
+      )}`;
+
+      const image = await call('tools.makeScreenshot', { url, waitFor: '#image-canvas-0' });
+
+      expect({ method: received.method, path: received.path }).toEqual({
+        method: 'POST',
+        path: '/screenshot',
+      });
+      expect(JSON.parse(received.body)).toMatchObject({ url, waitFor: '#image-canvas-0' });
+      expect((await readAll(image)).equals(pdfBytes)).toBe(true);
     });
 
     it('rejects a refused browserless session so the job retries', async () => {
-      global.fetch = jest
-        .fn()
-        .mockResolvedValue({ ok: false, status: 429 }) as unknown as typeof fetch;
+      respond = (res) => {
+        res.statusCode = 429;
+        res.end('busy');
+      };
 
       await expect(
         call('tools.makeScreenshot', { url: 'http://example.test/map' }),
-      ).rejects.toThrow('Screenshot service responded with 429');
+      ).rejects.toThrow('429');
     });
   });
 
@@ -95,6 +115,48 @@ describe('tools service', () => {
       };
 
       await expect(call('tools.makeScreenshots', batch)).rejects.toThrow('502');
+    });
+  });
+
+  describe('mergePdfs', () => {
+    const joined = Buffer.from('%PDF-1.7 joined\nstartxref\n9\n%%EOF\n');
+    const callMerge = () =>
+      call('tools.mergePdfs', { parts: ['http://minio.test/a'], footer: '<b>n</b>' });
+
+    it('hands back a joined PDF that reaches its %%EOF', async () => {
+      respond = (res) => res.end(joined);
+
+      expect((await readAll(await callMerge())).equals(joined)).toBe(true);
+    });
+
+    it('fails a joined PDF that stops before its %%EOF, so no short extract is saved', async () => {
+      respond = (res) => res.end('%PDF-1.7 the first parts only');
+
+      await expect(readAll(await callMerge())).rejects.toThrow('%%EOF');
+    });
+
+    it('fails when tools breaks off the answer', async () => {
+      respond = (res) => {
+        res.write('%PDF-1.7 the first parts only');
+        setTimeout(() => res.destroy(), 20);
+      };
+
+      await expect(readAll(await callMerge())).rejects.toThrow();
+    });
+
+    it('posts the parts to /pdf/merge with the layout makePdf prints with', async () => {
+      respond = (res) => res.end(joined);
+      await readAll(await callMerge());
+      await readAll(await call('tools.makePdf', { url: 'http://example.test/page' }));
+
+      const [merge, single] = sentBodies.splice(-2);
+      expect(received.path).toBe('/pdf');
+      expect(merge).toMatchObject({ parts: ['http://minio.test/a'], footer: '<b>n</b>' });
+      expect({ height: merge.height, width: merge.width, margin: merge.margin }).toEqual({
+        height: single.height,
+        width: single.width,
+        margin: single.margin,
+      });
     });
   });
 

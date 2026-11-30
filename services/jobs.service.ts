@@ -5,7 +5,6 @@ import { Action, Method, Service } from 'moleculer-decorators';
 import moment from 'moment';
 import { Readable } from 'stream';
 import BullMqMixin from '../mixins/bullmq.mixin';
-import { toReadableStream } from '../utils/functions';
 
 const screenshotConcurrency = Number.parseInt(process.env.SCREENSHOT_CONCURRENCY || '', 10);
 const SCREENSHOT_FOLDER = 'temp/screenshots';
@@ -54,29 +53,24 @@ export default class JobsService extends moleculer.Service {
     const { url, hash, data, waitFor } = ctx.params;
     const { job } = ctx.locals;
 
-    let screenshotUrl = await this.cachedScreenshotUrl(ctx, hash);
+    // Keyed by request or form ids, not by what the map shows, so a stored one may be out of date.
+    const screenshot: NodeJS.ReadableStream = await ctx.call('tools.makeScreenshot', {
+      url,
+      waitFor,
+    });
+    job?.updateProgress(50);
 
-    job.updateProgress(50);
+    await this.uploadScreenshot(ctx, screenshot, hash);
 
+    const screenshotUrl = await this.cachedScreenshotUrl(ctx, hash);
     if (!screenshotUrl) {
-      const screenshot = await ctx.call('tools.makeScreenshot', {
-        url,
-        waitFor,
-        stream: true,
-      });
-
-      await this.uploadScreenshot(ctx, toReadableStream(screenshot), hash);
-
-      screenshotUrl = await this.cachedScreenshotUrl(ctx, hash);
-      if (!screenshotUrl) {
-        throw new Error('Screenshot is emtpy');
-      }
+      throw new Error('Screenshot is emtpy');
     }
 
-    job.updateProgress(100);
+    job?.updateProgress(100);
 
     return {
-      job: job.id,
+      job: job?.id,
       url: screenshotUrl || '',
       hash,
       data: data || {},

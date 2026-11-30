@@ -1,3 +1,4 @@
+import { Readable } from 'stream';
 import { ServiceBroker } from 'moleculer';
 import JobsService from './jobs.service';
 
@@ -60,6 +61,31 @@ describe('screenshot actions', () => {
       expect(pattern.test('0cc175b9c0f1b6a831c399e269772661')).toBe(true);
       expect(pattern.test('../uploads/forms/x')).toBe(false);
     }
+  });
+});
+
+describe('saveScreenshot', () => {
+  const { saveScreenshot } = JobsService.prototype as unknown as {
+    saveScreenshot: (this: unknown, ctx: unknown) => Promise<{ url: string }>;
+  };
+
+  it('takes the map again even when one is stored under its hash', async () => {
+    const hash = '0cc175b9c0f1b6a831c399e269772661';
+    const call = jest.fn(async (action: string) => {
+      if (action === 'minio.fileStat')
+        return { exists: true, lastModified: new Date(), presignedUrl: 'url-stored' };
+      if (action === 'tools.makeScreenshot') return Readable.from([Buffer.from('jpeg')]);
+    });
+    const ctx = {
+      params: { url: 'http://maps.test/rusys?request=7', hash, waitFor: '#image-canvas-0' },
+      locals: { job: { id: '1', updateProgress: jest.fn() } },
+      call,
+    };
+
+    await saveScreenshot.call(createJobsService(), ctx);
+
+    expect(call).toHaveBeenCalledWith('tools.makeScreenshot', expect.anything());
+    expect(call).toHaveBeenCalledWith('minio.uploadFile', expect.anything(), expect.anything());
   });
 });
 

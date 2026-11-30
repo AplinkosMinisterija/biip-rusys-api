@@ -1,19 +1,26 @@
 'use strict';
 
+import { randomUUID } from 'crypto';
 import _ from 'lodash';
 import moleculer, { Context } from 'moleculer';
-import { Action, Service } from 'moleculer-decorators';
+import { Action, Method, Service } from 'moleculer-decorators';
 import moment from 'moment';
-import { PassThrough, Readable } from 'stream';
+import { finished, PassThrough, Readable } from 'stream';
 import BullMqMixin from '../mixins/bullmq.mixin';
 import { FILE_TYPES, throwNotFoundError, throwValidationError } from '../types';
-import { toHmacHash, toMD5Hash } from '../utils/functions';
+import type { FileUploadResponse } from './minio.service';
+import { toHmacHash } from '../utils/functions';
 import { getTemplateHtml } from '../utils/html';
 import {
   getInformationalForms,
   getMapsSearchParams,
   getPlaces,
+  getPlaceScreenshotRefs,
+  getPlaceTableRows,
   getRequestData,
+  PDF_PART_PLACES,
+  REQUEST_PDF_PARTS,
+  RequestPdfPart,
 } from '../utils/pdf/requests';
 import { getObservationFormProperties, getRequestFolderName, LKS_94_CRS } from '../utils/requests';
 import { placeScreenshotKey } from '../utils/screenshots';
@@ -76,6 +83,123 @@ export function findEmptyScreenshots(
   return empty;
 }
 
+function requireSnapshot(placeIds: number[] | undefined, part: RequestPdfPart) {
+  if (!placeIds) throw new Error(`A ${part} part is printed only from its PDF's place snapshot`);
+  return placeIds;
+}
+
+export async function getRequestPdfData(
+  ctx: Context,
+  id: number,
+  part?: RequestPdfPart,
+  offset = 0,
+  placeIds?: number[],
+) {
+  if (part === 'summary') {
+    const snapshot = requireSnapshot(placeIds, part);
+    const data = await getRequestData(ctx, id, { loadPlaces: false });
+    const places = await getPlaceTableRows(ctx, id, {
+      date: data.requestDate,
+      translatesAndFormTypes: data.translates,
+      placeIds: snapshot,
+    });
+    return { ...data, places, sections: { summary: true }, placesOffset: 0 };
+  }
+
+  if (part === 'places') {
+    const snapshot = requireSnapshot(placeIds, part);
+    const data = await getRequestData(ctx, id, {
+      loadLegend: false,
+      loadInformationalForms: false,
+      placeIds: snapshot.slice(offset, offset + PDF_PART_PLACES),
+    });
+    return { ...data, sections: { places: true }, placesOffset: offset };
+  }
+
+  if (part === 'informational') {
+    const data = await getRequestData(ctx, id, { loadPlaces: false, loadLegend: false });
+    return {
+      ...data,
+      places: [] as typeof data.places,
+      sections: { informational: true },
+      placesOffset: 0,
+    };
+  }
+
+  const data = placeIds
+    ? await getRequestData(ctx, id, { placeIds })
+    : await getRequestData(ctx, id);
+  return {
+    ...data,
+    sections: { summary: true, places: true, informational: true },
+    placesOffset: 0,
+  };
+}
+
+function mapsUrl(params: URLSearchParams) {
+  const mapHost = process.env.MAPS_HOST || 'https://maps.biip.lt';
+  return `${mapHost}/rusys?${params.toString()}`;
+}
+
+function informationalFormsUrl(params: URLSearchParams, forms: Array<{ id: number }>) {
+  const withForms = new URLSearchParams(params);
+  withForms.set('informationalForm', JSON.stringify({ $in: forms.map((form) => form.id).sort() }));
+  return mapsUrl(withForms);
+}
+
+// More places than this without a map means the screenshot jobs failed, not that places were approved meanwhile.
+const LATE_PLACES_LIMIT = 250;
+
+// What was approved while the screenshots were taken is in the PDF without a map yet.
+async function photographLateMaps(
+  ctx: Context,
+  places: Array<{ id: number; hash: string }>,
+  informationalForms: Record<string, { hash: string; forms: Array<{ id: number }> }>,
+  screenshotsByHash: Record<string, string>,
+) {
+  const latePlaces = places.filter(({ id }) => !screenshotsByHash[placeScreenshotKey(id)]);
+  const lateForms = Object.values(informationalForms).filter(
+    ({ hash }) => !screenshotsByHash[hash],
+  );
+  if (latePlaces.length > LATE_PLACES_LIMIT || (!latePlaces.length && !lateForms.length)) return;
+
+  const params = await getMapsSearchParams(ctx);
+  // Inherited, the PDF job's meta would let each screenshot set that job's progress.
+  const opts = { timeout: 0, meta: { job: null as null } };
+  for (const chunk of _.chunk(latePlaces, PLACE_SCREENSHOT_CHUNK)) {
+    const taken = await ctx.call(
+      'jobs.saveScreenshots',
+      { url: mapsUrl(params), places: chunk },
+      opts,
+    );
+    Object.assign(screenshotsByHash, toScreenshotsByHash([taken]));
+  }
+  for (const { hash, forms } of lateForms) {
+    const url = informationalFormsUrl(params, forms);
+    const taken = await ctx.call(
+      'jobs.saveScreenshot',
+      { url, hash, waitFor: '#image-canvas-0' },
+      opts,
+    );
+    Object.assign(screenshotsByHash, toScreenshotsByHash([taken]));
+  }
+}
+
+const PDF_PARTS_AT_ONCE = 2;
+// The cacher's own 1 hour would expire mid-print: tens of thousands of places print for hours.
+const PDF_SNAPSHOT_TTL = 24 * 60 * 60;
+// The bucket expires this prefix after 7 days, which is also the presigned url's life.
+const PDF_PART_FOLDER = 'temp';
+
+export function listPdfParts(placesCount: number, withInformational: boolean) {
+  const parts: Array<{ part: RequestPdfPart; offset: number }> = [{ part: 'summary', offset: 0 }];
+  for (let offset = 0; offset < placesCount; offset += PDF_PART_PLACES) {
+    parts.push({ part: 'places', offset });
+  }
+  if (withInformational) parts.push({ part: 'informational', offset: 0 });
+  return parts;
+}
+
 @Service({
   name: 'jobs.requests',
   mixins: [BullMqMixin],
@@ -110,12 +234,15 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const screenshotsByHash = toScreenshotsByHash(Object.values(childrenValues));
 
-    const requestData = await getRequestData(ctx, id);
+    const requestData = await getRequestData(ctx, id, { loadPlaces: false, loadLegend: false });
+    const places = await getPlaceScreenshotRefs(ctx, id, requestData.requestDate);
 
-    const placesCount = requestData?.places?.length || 0;
+    await photographLateMaps(ctx, places, requestData.informationalForms, screenshotsByHash);
+
+    const placesCount = places.length;
     const informationalFormsCount = Object.keys(requestData?.informationalForms)?.length || 0;
 
-    const emptyScreenshots = findEmptyScreenshots(requestData, screenshotsByHash);
+    const emptyScreenshots = findEmptyScreenshots({ ...requestData, places }, screenshotsByHash);
 
     if (Object.keys(emptyScreenshots).length) {
       throwValidationError('Empty screenshots', {
@@ -125,51 +252,69 @@ export default class JobsRequestsService extends moleculer.Service {
       });
     }
 
-    const screenshotsHash = toMD5Hash(`id=${id}&date=${moment().format('YYYYMMDDHHmmsss')}`);
+    const screenshotsHash = randomUUID();
 
-    const redisKey = `screenshots.${screenshotsHash}`;
-
-    await this.broker.cacher.set(redisKey, screenshotsByHash);
+    const screenshotsKey = `screenshots.${screenshotsHash}`;
+    const placesKey = `pdf.places.${screenshotsHash}`;
+    await this.broker.cacher.set(screenshotsKey, screenshotsByHash, PDF_SNAPSHOT_TTL);
+    await this.broker.cacher.set(
+      placesKey,
+      places.map((place) => place.id),
+      PDF_SNAPSHOT_TTL,
+    );
 
     const secret = getRequestSecret(request);
 
-    const footerHtml = getTemplateHtml('footer.ejs', {
-      id,
-      systemName: requestData.systemNameFooter,
-    });
+    const footerHtml = (numbers?: 'none' | 'only') =>
+      getTemplateHtml('footer.ejs', { id, systemName: requestData.systemNameFooter, numbers });
+    const htmlUrl = (query = '') =>
+      `${process.env.SERVER_HOST}/jobs/requests/${id}/html?secret=${secret}&skey=${screenshotsHash}${query}`;
 
-    const pdf: NodeJS.ReadableStream = await ctx.call('tools.makePdf', {
-      url: `${process.env.SERVER_HOST}/jobs/requests/${id}/html?secret=${secret}&skey=${screenshotsHash}`,
-      footer: footerHtml,
-    });
+    try {
+      const pdf: NodeJS.ReadableStream =
+        placesCount <= PDF_PART_PLACES
+          ? await ctx.call('tools.makePdf', { url: htmlUrl(), footer: footerHtml() })
+          : await this.printPdfInParts(
+              ctx,
+              id,
+              listPdfParts(placesCount, !requestData.isInvasive),
+              htmlUrl,
+              footerHtml,
+            );
 
-    const folder = getRequestFolderName(
-      request.createdBy as unknown as User,
-      request.tenant as Tenant,
-    );
+      const folder = getRequestFolderName(
+        request.createdBy as unknown as User,
+        request.tenant as Tenant,
+      );
 
-    const result: any = await ctx.call(
-      'minio.uploadFile',
-      {
-        payload: pdf,
-        folder,
-        isPrivate: true,
-        types: FILE_TYPES,
-      },
-      {
-        meta: {
-          mimetype: 'application/pdf',
-          filename: `israsas-${request.id}.pdf`,
+      const result: FileUploadResponse = await ctx.call(
+        'minio.uploadFile',
+        {
+          payload: pdf,
+          folder,
+          isPrivate: true,
+          types: FILE_TYPES,
         },
-      },
-    );
+        {
+          meta: {
+            mimetype: 'application/pdf',
+            filename: `israsas-${request.id}.pdf`,
+          },
+        },
+      );
 
-    await ctx.call('requests.saveGeneratedPdf', {
-      id,
-      url: result.url,
-    });
+      await ctx.call('requests.saveGeneratedPdf', {
+        id,
+        url: result.url,
+      });
 
-    return { job: job.id, url: result.url };
+      return { job: job.id, url: result.url };
+    } finally {
+      // Both keys expire anyway; a failed removal must not redo a PDF that is already saved.
+      await this.broker.cacher
+        .del([screenshotsKey, placesKey])
+        .catch((error: unknown) => this.logger.warn('PDF snapshot not removed', error));
+    }
   }
 
   @Action({
@@ -327,37 +472,26 @@ export default class JobsRequestsService extends moleculer.Service {
     const data: any[] = [];
 
     const { id } = ctx.params;
-    const requestData = await getRequestData(ctx, id);
+    const requestData = await getRequestData(ctx, id, { loadPlaces: false, loadLegend: false });
+    const places = await getPlaceScreenshotRefs(ctx, id, requestData.requestDate);
 
     const params = await getMapsSearchParams(ctx);
-
-    function getUrl(params: URLSearchParams) {
-      const mapHost = process.env.MAPS_HOST || 'https://maps.biip.lt';
-      return `${mapHost}/rusys?${params.toString()}`;
-    }
 
     // add preview screenshot
     params.set('request', requestData?.id?.toString());
 
     data.push({
-      url: getUrl(params),
+      url: mapsUrl(params),
       hash: requestData.previewScreenshotHash,
     });
     params.delete('request');
 
-    const placesUrl = getUrl(params);
+    const placesUrl = mapsUrl(params);
 
     // add all informational forms by species
     Object.values(requestData?.informationalForms).forEach((item) => {
-      const formsIds = item.forms.map((item: any) => item.id).sort();
-      params.set(
-        'informationalForm',
-        JSON.stringify({
-          $in: formsIds,
-        }),
-      );
       data.push({
-        url: getUrl(params),
+        url: informationalFormsUrl(params, item.forms),
         hash: item.hash,
       });
     });
@@ -369,8 +503,8 @@ export default class JobsRequestsService extends moleculer.Service {
         action: 'saveScreenshot',
         options: SCREENSHOT_JOB_OPTIONS,
       })),
-      ..._.chunk(requestData?.places, PLACE_SCREENSHOT_CHUNK).map((places) => ({
-        params: { url: placesUrl, places: places.map(({ id, hash }) => ({ id, hash })) },
+      ..._.chunk(places, PLACE_SCREENSHOT_CHUNK).map((chunk) => ({
+        params: { url: placesUrl, places: chunk },
         name: 'jobs',
         action: 'saveScreenshots',
         options: SCREENSHOT_JOB_OPTIONS,
@@ -436,6 +570,8 @@ export default class JobsRequestsService extends moleculer.Service {
       },
       secret: 'string',
       skey: 'string',
+      part: { type: 'enum', values: REQUEST_PDF_PARTS, optional: true },
+      offset: { type: 'number', convert: true, integer: true, min: 0, optional: true },
     },
     rest: 'GET /:id/html',
     auth: AuthType.PUBLIC,
@@ -443,13 +579,13 @@ export default class JobsRequestsService extends moleculer.Service {
   })
   async getRequestHtml(
     ctx: Context<
-      { id: number; secret: string; skey: string },
+      { id: number; secret: string; skey: string; part?: RequestPdfPart; offset?: number },
       { $responseType: string; $responseHeaders: any }
     >,
   ) {
     ctx.meta.$responseType = 'text/html';
 
-    const { id, secret, skey: screenshotsRedisKey } = ctx.params;
+    const { id, secret, skey: screenshotsRedisKey, part, offset } = ctx.params;
 
     const request: Request = await ctx.call('requests.resolve', { id });
 
@@ -458,26 +594,112 @@ export default class JobsRequestsService extends moleculer.Service {
       return throwNotFoundError('Invalid secret!');
     }
 
-    const requestData = await getRequestData(ctx, id);
-
     let screenshotsByHash: any = {};
+    let placeIds: number[] | undefined;
 
     if (screenshotsRedisKey !== 'admin_preview') {
       screenshotsByHash = await this.broker.cacher.get(`screenshots.${screenshotsRedisKey}`);
+      const cachedPlaceIds: unknown = await this.broker.cacher.get(
+        `pdf.places.${screenshotsRedisKey}`,
+      );
+      placeIds = Array.isArray(cachedPlaceIds) ? cachedPlaceIds : undefined;
+      if (!screenshotsByHash || !placeIds) {
+        return throwNotFoundError('This PDF snapshot has expired');
+      }
     }
 
+    const requestData = await getRequestPdfData(ctx, id, part, offset, placeIds);
+
+    const isPrint = screenshotsRedisKey !== 'admin_preview';
+    const screenshotOf = (key: string) => {
+      if (isPrint && !screenshotsByHash[key]) {
+        throw new Error(`The PDF snapshot has no map ${key}`);
+      }
+      return screenshotsByHash[key] || '';
+    };
+
     // set screenshots for places
-    requestData?.places.forEach((p) => {
-      p.screenshot = screenshotsByHash[placeScreenshotKey(p.id)] || '';
-    });
+    if (requestData.sections.places) {
+      requestData.places.forEach((p: { id: number; screenshot: string }) => {
+        p.screenshot = screenshotOf(placeScreenshotKey(p.id));
+      });
+    }
 
     // set screenshots for informational forms
-    Object.entries(requestData?.informationalForms).forEach(([key, value]) => {
-      requestData.informationalForms[key].screenshot = screenshotsByHash[value.hash] || '';
-    });
+    if (requestData.sections.informational && !requestData.isInvasive) {
+      Object.entries(requestData.informationalForms || {}).forEach(([key, value]) => {
+        requestData.informationalForms[key].screenshot = screenshotOf(value.hash);
+      });
+    }
 
     requestData.previewScreenshot = screenshotsByHash[requestData.previewScreenshotHash] || '';
 
     return getTemplateHtml('request-pdf.ejs', requestData);
+  }
+
+  @Method
+  async printPdfInParts(
+    ctx: Context,
+    id: number,
+    parts: Array<{ part: RequestPdfPart; offset: number }>,
+    htmlUrl: (query: string) => string,
+    footerHtml: (numbers: 'none' | 'only') => string,
+  ): Promise<NodeJS.ReadableStream> {
+    const uploaded: FileUploadResponse[] = [];
+    const removeParts = async () => {
+      for (const { path } of uploaded) {
+        await ctx.call('minio.removeFile', { path });
+      }
+    };
+    const printPart = async ({ part, offset }: { part: RequestPdfPart; offset: number }) => {
+      const pdf: NodeJS.ReadableStream = await ctx.call('tools.makePdf', {
+        url: htmlUrl(`&part=${part}&offset=${offset}`),
+        footer: footerHtml('none'),
+      });
+      // No `name`: a random object name keeps a part of the extract unguessable.
+      const object: FileUploadResponse = await ctx.call(
+        'minio.uploadFile',
+        {
+          payload: pdf,
+          folder: PDF_PART_FOLDER,
+          isPrivate: true,
+          types: FILE_TYPES,
+          presign: true,
+        },
+        {
+          meta: { mimetype: 'application/pdf', filename: `israsas-${id}-${part}.pdf` },
+          timeout: 0,
+        },
+      );
+      uploaded.push(object);
+      return object;
+    };
+
+    try {
+      // Single observations are read live, so they print first, beside the snapshot taken moments ago.
+      const printOrder = _.sortBy(parts, ({ part }) => (part === 'informational' ? 0 : 1));
+      const urls = new Map<typeof parts[number], string>();
+      for (const batch of _.chunk(printOrder, PDF_PARTS_AT_ONCE)) {
+        // Settled, so a part still printing beside a failed one is uploaded before the cleanup runs.
+        const printed = await Promise.allSettled(batch.map(printPart));
+        for (const [index, result] of printed.entries()) {
+          if (result.status === 'rejected') throw result.reason;
+          urls.set(batch[index], result.value.presignedUrl);
+        }
+      }
+
+      const merged: NodeJS.ReadableStream = await ctx.call('tools.mergePdfs', {
+        parts: parts.map((part) => urls.get(part)),
+        footer: footerHtml('only'),
+      });
+      // tools fetches each part again while it streams the joined PDF, so they stay until it is read.
+      finished(merged, () =>
+        removeParts().catch((error: unknown) => this.logger.warn('PDF parts not removed', error)),
+      );
+      return merged;
+    } catch (err) {
+      await removeParts();
+      throw err;
+    }
   }
 }
