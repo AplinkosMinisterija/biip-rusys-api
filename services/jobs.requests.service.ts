@@ -5,7 +5,7 @@ import _ from 'lodash';
 import moleculer, { Context } from 'moleculer';
 import { Action, Method, Service } from 'moleculer-decorators';
 import moment from 'moment';
-import { PassThrough, Readable } from 'stream';
+import { finished, PassThrough, Readable } from 'stream';
 import BullMqMixin from '../mixins/bullmq.mixin';
 import { FILE_TYPES, throwNotFoundError, throwValidationError } from '../types';
 import type { FileUploadResponse } from './minio.service';
@@ -646,6 +646,11 @@ export default class JobsRequestsService extends moleculer.Service {
     footerHtml: (numbers: 'none' | 'only') => string,
   ): Promise<NodeJS.ReadableStream> {
     const uploaded: FileUploadResponse[] = [];
+    const removeParts = async () => {
+      for (const { path } of uploaded) {
+        await ctx.call('minio.removeFile', { path });
+      }
+    };
     const printPart = async ({ part, offset }: { part: RequestPdfPart; offset: number }) => {
       const pdf: NodeJS.ReadableStream = await ctx.call('tools.makePdf', {
         url: htmlUrl(`&part=${part}&offset=${offset}`),
@@ -683,14 +688,18 @@ export default class JobsRequestsService extends moleculer.Service {
         }
       }
 
-      return await ctx.call('tools.mergePdfs', {
+      const merged: NodeJS.ReadableStream = await ctx.call('tools.mergePdfs', {
         parts: parts.map((part) => urls.get(part)),
         footer: footerHtml('only'),
       });
-    } finally {
-      for (const { path } of uploaded) {
-        await ctx.call('minio.removeFile', { path });
-      }
+      // tools fetches each part again while it streams the joined PDF, so they stay until it is read.
+      finished(merged, () =>
+        removeParts().catch((error: unknown) => this.logger.warn('PDF parts not removed', error)),
+      );
+      return merged;
+    } catch (err) {
+      await removeParts();
+      throw err;
     }
   }
 }

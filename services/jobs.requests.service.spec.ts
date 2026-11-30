@@ -24,7 +24,7 @@ jest.mock('bullmq', () => ({
 
 import { Context, ServiceBroker } from 'moleculer';
 import { getPlaceScreenshotRefs, getPlaceTableRows, getRequestData } from '../utils/pdf/requests';
-import { Readable } from 'stream';
+import { PassThrough, Readable } from 'stream';
 import JobsRequestsService, {
   findEmptyScreenshots,
   getRequestSecret,
@@ -236,7 +236,7 @@ describe('generateAndSavePdf', () => {
     placeCount: number,
     makePdf: (params: { url: string }) => Promise<unknown> = async () => Readable.from(['%PDF']),
     photographed = placeCount,
-    extra: { informationalForms?: object; delError?: Error } = {},
+    extra: { informationalForms?: object; delError?: Error; merged?: NodeJS.ReadableStream } = {},
   ) => {
     process.env.JWT_MAPS_SECRET = 'test-secret';
     const refs = Array.from({ length: placeCount }, (_, index) => ({
@@ -261,7 +261,7 @@ describe('generateAndSavePdf', () => {
       if (action === 'requests.resolve')
         return { id: 7, createdAt: '2026-01-01', createdBy: { id: 1 } };
       if (action === 'tools.makePdf') return makePdf(params as { url: string });
-      if (action === 'tools.mergePdfs') return Readable.from(['%PDF merged']);
+      if (action === 'tools.mergePdfs') return extra.merged ?? Readable.from(['%PDF merged']);
       if (action === 'minio.uploadFile') {
         const body = await readAll((params as { payload: NodeJS.ReadableStream }).payload);
         return { path: 'temp/part', presignedUrl: `http://minio.test/${body}`, url: 'http://file' };
@@ -431,6 +431,20 @@ describe('generateAndSavePdf', () => {
     await expect(result).rejects.toThrow('print failed');
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(calls(call, 'minio.removeFile').length).toBe(calls(call, 'minio.uploadFile').length);
+  });
+
+  it('keeps the printed parts until tools has read the joined PDF to its end', async () => {
+    const joined = new PassThrough();
+    const { call, result } = await run(401, undefined, 401, { merged: joined });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(calls(call, 'tools.mergePdfs')).toHaveLength(1);
+    expect(calls(call, 'minio.removeFile')).toHaveLength(0);
+
+    joined.end('%PDF merged %%EOF');
+    await result;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls(call, 'minio.removeFile')).toHaveLength(4);
   });
 
   it('saves nothing and removes the printed parts when a part fails', async () => {
