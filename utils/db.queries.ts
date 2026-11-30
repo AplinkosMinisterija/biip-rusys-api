@@ -109,6 +109,8 @@ export function getPlacesByRequestIds(
     limit?: number;
     offset?: number;
     pdfOrder?: boolean;
+    placeIds?: number[];
+    refsOnly?: boolean;
   },
 ) {
   const knex = getAdapter();
@@ -177,7 +179,9 @@ export function getPlacesByRequestIds(
       .join(placesTable, `${matchesTable}.placeId`, `${placesTable}.id`);
   }
 
-  const paged = opts?.pdfOrder && endOfDate ? inPdfOrder(query, endOfDate) : query;
+  if (opts?.placeIds) query.whereIn(`${placesTable}.id`, opts.placeIds);
+
+  const paged = opts?.pdfOrder && endOfDate ? inPdfOrder(query, endOfDate, opts.refsOnly) : query;
 
   if (opts?.offset) paged.offset(opts.offset);
   if (opts?.limit) paged.limit(opts.limit);
@@ -186,7 +190,7 @@ export function getPlacesByRequestIds(
 }
 
 // Same order as utils/pdf/order.ts › comparePlacesForPdf; a place with no relevant form sorts as observed today.
-function inPdfOrder(query: Knex.QueryBuilder, endOfDate: string) {
+function inPdfOrder(query: Knex.QueryBuilder, endOfDate: string, refsOnly = false) {
   const knex = getAdapter();
   const lastObserved = knex('approved_forms')
     .select('place_id', knex.raw(`max((observed_at at time zone 'Europe/Vilnius')::date) as day`))
@@ -196,7 +200,7 @@ function inPdfOrder(query: Knex.QueryBuilder, endOfDate: string) {
     .as('last_observed');
 
   return knex
-    .select('matched.*')
+    .select(refsOnly ? ['matched.id', 'matched.geom_hash'] : 'matched.*')
     .from(query.clearOrder().as('matched'))
     .leftJoin(lastObserved, 'last_observed.place_id', 'matched.id')
     .orderByRaw('last_observed.day desc nulls first')

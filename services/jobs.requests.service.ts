@@ -82,26 +82,35 @@ export function findEmptyScreenshots(
   return empty;
 }
 
+function requireSnapshot(placeIds: number[] | undefined, part: RequestPdfPart) {
+  if (!placeIds) throw new Error(`A ${part} part is printed only from its PDF's place snapshot`);
+  return placeIds;
+}
+
 export async function getRequestPdfData(
   ctx: Context,
   id: number,
   part?: RequestPdfPart,
   offset = 0,
+  placeIds?: number[],
 ) {
   if (part === 'summary') {
+    const snapshot = requireSnapshot(placeIds, part);
     const data = await getRequestData(ctx, id, { loadPlaces: false });
     const places = await getPlaceTableRows(ctx, id, {
       date: data.requestDate,
       translatesAndFormTypes: data.translates,
+      placeIds: snapshot,
     });
     return { ...data, places, sections: { summary: true }, placesOffset: 0 };
   }
 
   if (part === 'places') {
+    const snapshot = requireSnapshot(placeIds, part);
     const data = await getRequestData(ctx, id, {
       loadLegend: false,
       loadInformationalForms: false,
-      placesRange: { offset, limit: PDF_PART_PLACES },
+      placeIds: snapshot.slice(offset, offset + PDF_PART_PLACES),
     });
     return { ...data, sections: { places: true }, placesOffset: offset };
   }
@@ -116,7 +125,9 @@ export async function getRequestPdfData(
     };
   }
 
-  const data = await getRequestData(ctx, id);
+  const data = placeIds
+    ? await getRequestData(ctx, id, { placeIds })
+    : await getRequestData(ctx, id);
   return {
     ...data,
     sections: { summary: true, places: true, informational: true },
@@ -124,7 +135,30 @@ export async function getRequestPdfData(
   };
 }
 
+function mapsUrl(params: URLSearchParams) {
+  const mapHost = process.env.MAPS_HOST || 'https://maps.biip.lt';
+  return `${mapHost}/rusys?${params.toString()}`;
+}
+
+// A place approved while the screenshots were taken is in the PDF's snapshot without a map.
+async function photographLatePlaces(
+  ctx: Context,
+  places: Array<{ id: number; hash: string }>,
+  screenshotsByHash: Record<string, string>,
+) {
+  const late = places.filter(({ id }) => !screenshotsByHash[placeScreenshotKey(id)]);
+  if (!late.length) return;
+
+  const url = mapsUrl(await getMapsSearchParams(ctx));
+  for (const chunk of _.chunk(late, PLACE_SCREENSHOT_CHUNK)) {
+    const taken = await ctx.call('jobs.saveScreenshots', { url, places: chunk }, { timeout: 0 });
+    Object.assign(screenshotsByHash, toScreenshotsByHash([taken]));
+  }
+}
+
 const PDF_PARTS_AT_ONCE = 2;
+// The cacher's own 1 hour would expire mid-print: tens of thousands of places print for hours.
+const PDF_SNAPSHOT_TTL = 24 * 60 * 60;
 // The bucket expires this prefix after 7 days, which is also the presigned url's life.
 const PDF_PART_FOLDER = 'temp';
 
@@ -174,6 +208,8 @@ export default class JobsRequestsService extends moleculer.Service {
     const requestData = await getRequestData(ctx, id, { loadPlaces: false, loadLegend: false });
     const places = await getPlaceScreenshotRefs(ctx, id, requestData.requestDate);
 
+    await photographLatePlaces(ctx, places, screenshotsByHash);
+
     const placesCount = places.length;
     const informationalFormsCount = Object.keys(requestData?.informationalForms)?.length || 0;
 
@@ -189,9 +225,14 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const screenshotsHash = toMD5Hash(`id=${id}&date=${moment().format('YYYYMMDDHHmmsss')}`);
 
-    const redisKey = `screenshots.${screenshotsHash}`;
-
-    await this.broker.cacher.set(redisKey, screenshotsByHash);
+    const screenshotsKey = `screenshots.${screenshotsHash}`;
+    const placesKey = `pdf.places.${screenshotsHash}`;
+    await this.broker.cacher.set(screenshotsKey, screenshotsByHash, PDF_SNAPSHOT_TTL);
+    await this.broker.cacher.set(
+      placesKey,
+      places.map((place) => place.id),
+      PDF_SNAPSHOT_TTL,
+    );
 
     const secret = getRequestSecret(request);
 
@@ -200,44 +241,48 @@ export default class JobsRequestsService extends moleculer.Service {
     const htmlUrl = (query = '') =>
       `${process.env.SERVER_HOST}/jobs/requests/${id}/html?secret=${secret}&skey=${screenshotsHash}${query}`;
 
-    const pdf: NodeJS.ReadableStream =
-      placesCount <= PDF_PART_PLACES
-        ? await ctx.call('tools.makePdf', { url: htmlUrl(), footer: footerHtml() })
-        : await this.printPdfInParts(
-            ctx,
-            id,
-            listPdfParts(placesCount, !requestData.isInvasive),
-            htmlUrl,
-            footerHtml,
-          );
+    try {
+      const pdf: NodeJS.ReadableStream =
+        placesCount <= PDF_PART_PLACES
+          ? await ctx.call('tools.makePdf', { url: htmlUrl(), footer: footerHtml() })
+          : await this.printPdfInParts(
+              ctx,
+              id,
+              listPdfParts(placesCount, !requestData.isInvasive),
+              htmlUrl,
+              footerHtml,
+            );
 
-    const folder = getRequestFolderName(
-      request.createdBy as unknown as User,
-      request.tenant as Tenant,
-    );
+      const folder = getRequestFolderName(
+        request.createdBy as unknown as User,
+        request.tenant as Tenant,
+      );
 
-    const result: any = await ctx.call(
-      'minio.uploadFile',
-      {
-        payload: pdf,
-        folder,
-        isPrivate: true,
-        types: FILE_TYPES,
-      },
-      {
-        meta: {
-          mimetype: 'application/pdf',
-          filename: `israsas-${request.id}.pdf`,
+      const result: FileUploadResponse = await ctx.call(
+        'minio.uploadFile',
+        {
+          payload: pdf,
+          folder,
+          isPrivate: true,
+          types: FILE_TYPES,
         },
-      },
-    );
+        {
+          meta: {
+            mimetype: 'application/pdf',
+            filename: `israsas-${request.id}.pdf`,
+          },
+        },
+      );
 
-    await ctx.call('requests.saveGeneratedPdf', {
-      id,
-      url: result.url,
-    });
+      await ctx.call('requests.saveGeneratedPdf', {
+        id,
+        url: result.url,
+      });
 
-    return { job: job.id, url: result.url };
+      return { job: job.id, url: result.url };
+    } finally {
+      await this.broker.cacher.del([screenshotsKey, placesKey]);
+    }
   }
 
   @Action({
@@ -400,21 +445,16 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const params = await getMapsSearchParams(ctx);
 
-    function getUrl(params: URLSearchParams) {
-      const mapHost = process.env.MAPS_HOST || 'https://maps.biip.lt';
-      return `${mapHost}/rusys?${params.toString()}`;
-    }
-
     // add preview screenshot
     params.set('request', requestData?.id?.toString());
 
     data.push({
-      url: getUrl(params),
+      url: mapsUrl(params),
       hash: requestData.previewScreenshotHash,
     });
     params.delete('request');
 
-    const placesUrl = getUrl(params);
+    const placesUrl = mapsUrl(params);
 
     // add all informational forms by species
     Object.values(requestData?.informationalForms).forEach((item) => {
@@ -426,7 +466,7 @@ export default class JobsRequestsService extends moleculer.Service {
         }),
       );
       data.push({
-        url: getUrl(params),
+        url: mapsUrl(params),
         hash: item.hash,
       });
     });
@@ -529,13 +569,21 @@ export default class JobsRequestsService extends moleculer.Service {
       return throwNotFoundError('Invalid secret!');
     }
 
-    const requestData = await getRequestPdfData(ctx, id, part, offset);
-
     let screenshotsByHash: any = {};
+    let placeIds: number[] | undefined;
 
     if (screenshotsRedisKey !== 'admin_preview') {
       screenshotsByHash = await this.broker.cacher.get(`screenshots.${screenshotsRedisKey}`);
+      const cachedPlaceIds: unknown = await this.broker.cacher.get(
+        `pdf.places.${screenshotsRedisKey}`,
+      );
+      placeIds = Array.isArray(cachedPlaceIds) ? cachedPlaceIds : undefined;
+      if (!screenshotsByHash || !placeIds) {
+        return throwNotFoundError('This PDF snapshot has expired');
+      }
     }
+
+    const requestData = await getRequestPdfData(ctx, id, part, offset, placeIds);
 
     // set screenshots for places
     if (requestData.sections.places) {

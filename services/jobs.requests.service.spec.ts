@@ -137,7 +137,7 @@ describe('getRequestPdfData', () => {
     (getPlaceTableRows as jest.Mock).mockReset().mockResolvedValue([{ placeCode: 'RAD-1' }]);
   });
 
-  it('renders the whole document when no part is asked for', async () => {
+  it('renders the whole document live when it has no snapshot, as the admin preview does', async () => {
     const data = await getRequestPdfData(ctx, 7);
 
     expect(data).toMatchObject({
@@ -147,22 +147,40 @@ describe('getRequestPdfData', () => {
     expect(getRequestData).toHaveBeenCalledWith(ctx, 7);
   });
 
-  it('loads only the places of a places part', async () => {
-    const data = await getRequestPdfData(ctx, 7, 'places', 400);
+  it('renders the whole document from the places the print started with', async () => {
+    await getRequestPdfData(ctx, 7, undefined, 0, [3, 1]);
+
+    expect(getRequestData).toHaveBeenCalledWith(ctx, 7, { placeIds: [3, 1] });
+  });
+
+  it('loads only the places of a places part, taken from the snapshot', async () => {
+    const snapshot = Array.from({ length: 801 }, (_, index) => 1000 - index);
+
+    const data = await getRequestPdfData(ctx, 7, 'places', 400, snapshot);
 
     expect(getRequestData).toHaveBeenCalledWith(ctx, 7, {
       loadLegend: false,
       loadInformationalForms: false,
-      placesRange: { offset: 400, limit: 400 },
+      placeIds: snapshot.slice(400, 800),
     });
     expect(data).toMatchObject({ sections: { places: true }, placesOffset: 400 });
   });
 
-  it('gives the summary every place as a table row, without their forms', async () => {
-    const data = await getRequestPdfData(ctx, 7, 'summary');
+  it('gives the summary every place of the snapshot as a table row, without their forms', async () => {
+    const data = await getRequestPdfData(ctx, 7, 'summary', 0, [3, 1]);
 
     expect(getRequestData).toHaveBeenCalledWith(ctx, 7, { loadPlaces: false });
+    expect(getPlaceTableRows).toHaveBeenCalledWith(ctx, 7, {
+      date: '2026-01-01',
+      translatesAndFormTypes: {},
+      placeIds: [3, 1],
+    });
     expect(data).toMatchObject({ sections: { summary: true }, places: [{ placeCode: 'RAD-1' }] });
+  });
+
+  it('refuses a part without the snapshot its neighbours are printed from', async () => {
+    await expect(getRequestPdfData(ctx, 7, 'places', 0)).rejects.toThrow('snapshot');
+    await expect(getRequestPdfData(ctx, 7, 'summary')).rejects.toThrow('snapshot');
   });
 
   it('loads no places for the informational part', async () => {
@@ -210,6 +228,7 @@ describe('generateAndSavePdf', () => {
   const run = async (
     placeCount: number,
     makePdf: () => Promise<unknown> = async () => Readable.from(['%PDF']),
+    photographed = placeCount,
   ) => {
     process.env.JWT_MAPS_SECRET = 'test-secret';
     const refs = Array.from({ length: placeCount }, (_, index) => ({
@@ -224,7 +243,11 @@ describe('generateAndSavePdf', () => {
       systemNameFooter: 'Išrašas',
     });
     (getPlaceScreenshotRefs as jest.Mock).mockReset().mockResolvedValue(refs);
-    const call = jest.fn(async (action: string): Promise<unknown> => {
+    const call = jest.fn(async (action: string, params?: unknown): Promise<unknown> => {
+      if (action === 'jobs.saveScreenshots')
+        return (params as { places: Array<{ id: number; hash: string }> }).places.map(
+          ({ id, hash }) => ({ hash, url: 'late', place: id }),
+        );
       if (action === 'requests.resolve')
         return { id: 7, createdAt: '2026-01-01', createdBy: { id: 1 } };
       if (action === 'tools.makePdf') return makePdf();
@@ -241,18 +264,21 @@ describe('generateAndSavePdf', () => {
           id: 'job',
           getChildrenValues: async () => ({
             preview: { hash: 'preview', url: 'p' },
-            places: refs.map(({ id, hash }) => ({ hash, url: 'u', place: id })),
+            places: refs
+              .slice(0, photographed)
+              .map(({ id, hash }) => ({ hash, url: 'u', place: id })),
           }),
         },
       },
     };
+    const cacher = { set: jest.fn(), del: jest.fn() };
     const self = {
-      broker: { cacher: { set: jest.fn() } },
+      broker: { cacher },
       printPdfInParts: (JobsRequestsService.prototype as unknown as { printPdfInParts: unknown })
         .printPdfInParts,
     };
     const result = generateAndSavePdf.call(self, ctx);
-    return { call, result };
+    return { call, cacher, result };
   };
   const calls = (call: jest.Mock, action: string) =>
     call.mock.calls.filter(([name]) => name === action);
@@ -289,9 +315,36 @@ describe('generateAndSavePdf', () => {
     expect(calls(call, 'requests.saveGeneratedPdf')).toHaveLength(1);
   });
 
+  it('prints every part from one list of places, kept for longer than the print', async () => {
+    const { cacher, result } = await run(401);
+    await result;
+
+    const [key, placeIds, ttl] = cacher.set.mock.calls.find(([name]) =>
+      /^pdf\.places\./.test(name),
+    );
+    expect(placeIds).toEqual(Array.from({ length: 401 }, (_, index) => index + 1));
+    expect(ttl).toBeGreaterThan(60 * 60);
+    expect(cacher.set.mock.calls.every(([, , seconds]) => seconds === ttl)).toBe(true);
+    expect(cacher.del).toHaveBeenCalledWith([key.replace('pdf.places.', 'screenshots.'), key]);
+  });
+
+  it('photographs a place approved after the screenshots were taken instead of failing', async () => {
+    const { call, result } = await run(3, undefined, 2);
+    await result;
+
+    expect(calls(call, 'jobs.saveScreenshots')).toEqual([
+      [
+        'jobs.saveScreenshots',
+        { url: expect.any(String), places: [{ id: 3, hash: 'h3' }] },
+        { timeout: 0 },
+      ],
+    ]);
+    expect(calls(call, 'requests.saveGeneratedPdf')).toHaveLength(1);
+  });
+
   it('saves nothing and removes the printed parts when a part fails', async () => {
     let printed = 0;
-    const { call, result } = await run(401, async () => {
+    const { call, cacher, result } = await run(401, async () => {
       printed += 1;
       if (printed === 3) throw new Error('print failed');
       return Readable.from(['%PDF']);
@@ -299,6 +352,10 @@ describe('generateAndSavePdf', () => {
 
     await expect(result).rejects.toThrow('print failed');
     expect(calls(call, 'requests.saveGeneratedPdf')).toHaveLength(0);
+    expect(cacher.del).toHaveBeenCalledWith([
+      expect.stringMatching(/^screenshots\./),
+      expect.stringMatching(/^pdf\.places\./),
+    ]);
     expect(calls(call, 'minio.removeFile').length).toBe(calls(call, 'minio.uploadFile').length);
   });
 });

@@ -746,6 +746,8 @@ export default class RequestsService extends moleculer.Service {
       limit: 'number|convert|optional',
       offset: 'number|convert|optional',
       pdfOrder: 'boolean|optional',
+      placeIds: { type: 'array', items: 'number', optional: true },
+      refsOnly: 'boolean|optional',
     },
     // cache: {
     //   keys: ['id', 'date'],
@@ -758,9 +760,11 @@ export default class RequestsService extends moleculer.Service {
       offset?: number;
       limit?: number;
       pdfOrder?: boolean;
+      placeIds?: number[];
+      refsOnly?: boolean;
     }>,
   ) {
-    const { id, date, limit, offset, pdfOrder } = ctx.params;
+    const { id, date, limit, offset, pdfOrder, placeIds, refsOnly } = ctx.params;
     const ids = Array.isArray(id) ? id : [id];
 
     const requests: Request[] = await ctx.call('requests.resolve', {
@@ -774,24 +778,25 @@ export default class RequestsService extends moleculer.Service {
           limit,
           offset,
           pdfOrder,
+          placeIds,
+          refsOnly,
         }),
       ),
     );
 
     if (!result || !result?.length) return [];
 
-    const byPlace = new Map<number, { geom: Geometry; geomHash: string }>();
-    for (const row of result.flat() as Array<{ id: number; geom: Geometry; geomHash: string }>) {
+    const byPlace = new Map<number, { geom?: Geometry; geomHash: string }>();
+    for (const row of result.flat() as Array<{ id: number; geom?: Geometry; geomHash: string }>) {
       byPlace.set(row.id, { geom: row.geom, geomHash: row.geomHash });
     }
 
-    return [...byPlace.entries()]
-      .sort(([a], [b]) => a - b)
-      .map(([placeId, { geom, geomHash }]) => ({
-        placeId,
-        geom: getFeatureCollection(geom),
-        geomHash,
-      }));
+    const entries = [...byPlace.entries()];
+    if (!pdfOrder) entries.sort(([a], [b]) => a - b);
+
+    return entries.map(([placeId, { geom, geomHash }]) =>
+      refsOnly ? { placeId, geomHash } : { placeId, geom: getFeatureCollection(geom), geomHash },
+    );
   }
 
   @Action({
