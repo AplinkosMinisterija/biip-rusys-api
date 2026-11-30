@@ -1,5 +1,6 @@
 'use strict';
 
+import { randomUUID } from 'crypto';
 import _ from 'lodash';
 import moleculer, { Context } from 'moleculer';
 import { Action, Method, Service } from 'moleculer-decorators';
@@ -8,7 +9,7 @@ import { PassThrough, Readable } from 'stream';
 import BullMqMixin from '../mixins/bullmq.mixin';
 import { FILE_TYPES, throwNotFoundError, throwValidationError } from '../types';
 import type { FileUploadResponse } from './minio.service';
-import { toHmacHash, toMD5Hash } from '../utils/functions';
+import { toHmacHash } from '../utils/functions';
 import { getTemplateHtml } from '../utils/html';
 import {
   getInformationalForms,
@@ -140,18 +141,46 @@ function mapsUrl(params: URLSearchParams) {
   return `${mapHost}/rusys?${params.toString()}`;
 }
 
-// A place approved while the screenshots were taken is in the PDF's snapshot without a map.
-async function photographLatePlaces(
+function informationalFormsUrl(params: URLSearchParams, forms: Array<{ id: number }>) {
+  const withForms = new URLSearchParams(params);
+  withForms.set('informationalForm', JSON.stringify({ $in: forms.map((form) => form.id).sort() }));
+  return mapsUrl(withForms);
+}
+
+// More places than this without a map means the screenshot jobs failed, not that places were approved meanwhile.
+const LATE_PLACES_LIMIT = 250;
+
+// What was approved while the screenshots were taken is in the PDF without a map yet.
+async function photographLateMaps(
   ctx: Context,
   places: Array<{ id: number; hash: string }>,
+  informationalForms: Record<string, { hash: string; forms: Array<{ id: number }> }>,
   screenshotsByHash: Record<string, string>,
 ) {
-  const late = places.filter(({ id }) => !screenshotsByHash[placeScreenshotKey(id)]);
-  if (!late.length) return;
+  const latePlaces = places.filter(({ id }) => !screenshotsByHash[placeScreenshotKey(id)]);
+  const lateForms = Object.values(informationalForms).filter(
+    ({ hash }) => !screenshotsByHash[hash],
+  );
+  if (latePlaces.length > LATE_PLACES_LIMIT || (!latePlaces.length && !lateForms.length)) return;
 
-  const url = mapsUrl(await getMapsSearchParams(ctx));
-  for (const chunk of _.chunk(late, PLACE_SCREENSHOT_CHUNK)) {
-    const taken = await ctx.call('jobs.saveScreenshots', { url, places: chunk }, { timeout: 0 });
+  const params = await getMapsSearchParams(ctx);
+  // Inherited, the PDF job's meta would let each screenshot set that job's progress.
+  const opts = { timeout: 0, meta: { job: null as null } };
+  for (const chunk of _.chunk(latePlaces, PLACE_SCREENSHOT_CHUNK)) {
+    const taken = await ctx.call(
+      'jobs.saveScreenshots',
+      { url: mapsUrl(params), places: chunk },
+      opts,
+    );
+    Object.assign(screenshotsByHash, toScreenshotsByHash([taken]));
+  }
+  for (const { hash, forms } of lateForms) {
+    const url = informationalFormsUrl(params, forms);
+    const taken = await ctx.call(
+      'jobs.saveScreenshot',
+      { url, hash, waitFor: '#image-canvas-0' },
+      opts,
+    );
     Object.assign(screenshotsByHash, toScreenshotsByHash([taken]));
   }
 }
@@ -208,7 +237,7 @@ export default class JobsRequestsService extends moleculer.Service {
     const requestData = await getRequestData(ctx, id, { loadPlaces: false, loadLegend: false });
     const places = await getPlaceScreenshotRefs(ctx, id, requestData.requestDate);
 
-    await photographLatePlaces(ctx, places, screenshotsByHash);
+    await photographLateMaps(ctx, places, requestData.informationalForms, screenshotsByHash);
 
     const placesCount = places.length;
     const informationalFormsCount = Object.keys(requestData?.informationalForms)?.length || 0;
@@ -223,7 +252,7 @@ export default class JobsRequestsService extends moleculer.Service {
       });
     }
 
-    const screenshotsHash = toMD5Hash(`id=${id}&date=${moment().format('YYYYMMDDHHmmsss')}`);
+    const screenshotsHash = randomUUID();
 
     const screenshotsKey = `screenshots.${screenshotsHash}`;
     const placesKey = `pdf.places.${screenshotsHash}`;
@@ -281,7 +310,10 @@ export default class JobsRequestsService extends moleculer.Service {
 
       return { job: job.id, url: result.url };
     } finally {
-      await this.broker.cacher.del([screenshotsKey, placesKey]);
+      // Both keys expire anyway; a failed removal must not redo a PDF that is already saved.
+      await this.broker.cacher
+        .del([screenshotsKey, placesKey])
+        .catch((error: unknown) => this.logger.warn('PDF snapshot not removed', error));
     }
   }
 
@@ -458,15 +490,8 @@ export default class JobsRequestsService extends moleculer.Service {
 
     // add all informational forms by species
     Object.values(requestData?.informationalForms).forEach((item) => {
-      const formsIds = item.forms.map((item: any) => item.id).sort();
-      params.set(
-        'informationalForm',
-        JSON.stringify({
-          $in: formsIds,
-        }),
-      );
       data.push({
-        url: mapsUrl(params),
+        url: informationalFormsUrl(params, item.forms),
         hash: item.hash,
       });
     });
@@ -585,17 +610,27 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const requestData = await getRequestPdfData(ctx, id, part, offset, placeIds);
 
+    const isPrint = screenshotsRedisKey !== 'admin_preview';
+    const screenshotOf = (key: string) => {
+      if (isPrint && !screenshotsByHash[key]) {
+        throw new Error(`The PDF snapshot has no map ${key}`);
+      }
+      return screenshotsByHash[key] || '';
+    };
+
     // set screenshots for places
     if (requestData.sections.places) {
       requestData.places.forEach((p: { id: number; screenshot: string }) => {
-        p.screenshot = screenshotsByHash[placeScreenshotKey(p.id)] || '';
+        p.screenshot = screenshotOf(placeScreenshotKey(p.id));
       });
     }
 
     // set screenshots for informational forms
-    Object.entries(requestData.informationalForms || {}).forEach(([key, value]) => {
-      requestData.informationalForms[key].screenshot = screenshotsByHash[value.hash] || '';
-    });
+    if (requestData.sections.informational) {
+      Object.entries(requestData.informationalForms || {}).forEach(([key, value]) => {
+        requestData.informationalForms[key].screenshot = screenshotOf(value.hash);
+      });
+    }
 
     requestData.previewScreenshot = screenshotsByHash[requestData.previewScreenshotHash] || '';
 
@@ -638,8 +673,12 @@ export default class JobsRequestsService extends moleculer.Service {
     try {
       const urls: string[] = [];
       for (const batch of _.chunk(parts, PDF_PARTS_AT_ONCE)) {
-        const objects = await Promise.all(batch.map(printPart));
-        urls.push(...objects.map((object) => object.presignedUrl));
+        // Settled, so a part still printing beside a failed one is uploaded before the cleanup runs.
+        const printed = await Promise.allSettled(batch.map(printPart));
+        for (const result of printed) {
+          if (result.status === 'rejected') throw result.reason;
+          urls.push(result.value.presignedUrl);
+        }
       }
 
       return await ctx.call('tools.mergePdfs', { parts: urls, footer: footerHtml('only') });

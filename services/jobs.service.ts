@@ -60,7 +60,7 @@ export default class JobsService extends moleculer.Service {
       waitFor,
       stream: true,
     });
-    job.updateProgress(50);
+    job?.updateProgress(50);
 
     await this.uploadScreenshot(ctx, toReadableStream(screenshot), hash);
 
@@ -69,10 +69,10 @@ export default class JobsService extends moleculer.Service {
       throw new Error('Screenshot is emtpy');
     }
 
-    job.updateProgress(100);
+    job?.updateProgress(100);
 
     return {
-      job: job.id,
+      job: job?.id,
       url: screenshotUrl || '',
       hash,
       data: data || {},
