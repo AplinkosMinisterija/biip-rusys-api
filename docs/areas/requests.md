@@ -158,6 +158,12 @@ render from: adding a member makes a new checkbox appear in `biip-rusys-web` and
   pages grows with N² (20k pages 582 s), so tools prints numbers 500 pages at a time as body text
   placed where the footer would draw them, pixel-identical at 300 dpi (`NUMBERS_LAYOUT`, measured
   for portrait A4 with 50px margins and the frozen `browserless/chrome:latest` fonts).
+- **A map's url can outgrow a query string.** A species' single observations are mapped by naming
+  every form in `informationalForm` (2,073 forms for one species in a request of every endangered
+  place, a ~50 KB url), so `tools.makeScreenshot` posts it to biip-tools `POST /screenshot`. A GET
+  answered 431 and failed the whole PDF. maps-web itself posts any WMS request over 2,000
+  characters to QGIS (`splitUrlIfNeeded`). Locally, `vite preview` runs on Node and needs
+  `NODE_OPTIONS=--max-http-header-size=1048576`.
 - **Merged PDFs are not tagged.** A single print (≤400 places) carries Chrome's structure tree
   (`/StructTreeRoot`, `/MarkInfo`); joining parts keeps `/Lang` but drops the tree.
 - **Quadratic `reduce` spreads hid in the PDF path.** `getInfomationalFormsByRequest` and
