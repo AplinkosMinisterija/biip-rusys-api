@@ -119,9 +119,9 @@ export function getPlacesByRequestIds(
   const query = knex
     .select(
       `${placesTable}.id`,
-      // QGIS draws a place from this view, which is refreshed only after places.geom is written.
+      // What QGIS draws: this view, refreshed after places.geom, filtered as the sris and inva layers filter it.
       knex.raw(
-        `coalesce((select md5(ST_AsBinary(drawn.geom)) from places_with_taxonomies drawn where drawn.id = ${placesTable}.id), md5(ST_AsBinary(${placesTable}.geom))) as geom_hash`,
+        `coalesce((select md5(ST_AsBinary(drawn.geom)) from places_with_taxonomies drawn where drawn.id = ${placesTable}.id and drawn.deleted_at is null and drawn.relevant_forms_count > 0 and drawn.species_is_hidden is not true), 'undrawn') as geom_hash`,
       ),
     )
     .from(requestsTable)
