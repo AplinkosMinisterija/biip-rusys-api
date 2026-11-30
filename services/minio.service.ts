@@ -18,6 +18,11 @@ import {
 } from '../types';
 import { AuthType, UserAuthMeta } from './api.service';
 
+// minio's own typings do not compile under this TypeScript.
+const { Client: MinioClient } = require('minio') as {
+  Client: new (options: Record<string, unknown>) => unknown;
+};
+
 export const BUCKET_NAME = () => process.env.MINIO_BUCKET || 'rusys';
 
 // `url` follows the isPrivate flag; presignedUrl is set only when presign was asked for.
@@ -45,6 +50,19 @@ export interface FileUploadResponse {
   },
 })
 export default class MinioService extends Moleculer.Service {
+  // Given no size, minio-js sizes parts for a 5 TiB object and buffers ~560 MB of the stream per part.
+  @Method
+  createMinioClient() {
+    return new MinioClient({
+      endPoint: this.settings.endPoint,
+      port: this.settings.port,
+      useSSL: this.settings.useSSL,
+      accessKey: this.settings.accessKey,
+      secretKey: this.settings.secretKey,
+      partSize: 64 * 1024 * 1024,
+    });
+  }
+
   @Action({
     params: {
       bucketName: {
