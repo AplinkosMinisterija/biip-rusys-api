@@ -626,7 +626,7 @@ export default class JobsRequestsService extends moleculer.Service {
     }
 
     // set screenshots for informational forms
-    if (requestData.sections.informational) {
+    if (requestData.sections.informational && !requestData.isInvasive) {
       Object.entries(requestData.informationalForms || {}).forEach(([key, value]) => {
         requestData.informationalForms[key].screenshot = screenshotOf(value.hash);
       });
@@ -671,17 +671,22 @@ export default class JobsRequestsService extends moleculer.Service {
     };
 
     try {
-      const urls: string[] = [];
-      for (const batch of _.chunk(parts, PDF_PARTS_AT_ONCE)) {
+      // Single observations are read live, so they print first, beside the snapshot taken moments ago.
+      const printOrder = _.sortBy(parts, ({ part }) => (part === 'informational' ? 0 : 1));
+      const urls = new Map<typeof parts[number], string>();
+      for (const batch of _.chunk(printOrder, PDF_PARTS_AT_ONCE)) {
         // Settled, so a part still printing beside a failed one is uploaded before the cleanup runs.
         const printed = await Promise.allSettled(batch.map(printPart));
-        for (const result of printed) {
+        for (const [index, result] of printed.entries()) {
           if (result.status === 'rejected') throw result.reason;
-          urls.push(result.value.presignedUrl);
+          urls.set(batch[index], result.value.presignedUrl);
         }
       }
 
-      return await ctx.call('tools.mergePdfs', { parts: urls, footer: footerHtml('only') });
+      return await ctx.call('tools.mergePdfs', {
+        parts: parts.map((part) => urls.get(part)),
+        footer: footerHtml('only'),
+      });
     } finally {
       for (const { path } of uploaded) {
         await ctx.call('minio.removeFile', { path });

@@ -7,6 +7,12 @@ jest.mock('../utils/pdf/requests', () => ({
   getMapsSearchParams: jest.fn().mockResolvedValue(new URLSearchParams()),
 }));
 
+const readAll = async (stream: NodeJS.ReadableStream) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk as Buffer));
+  return Buffer.concat(chunks).toString();
+};
+
 type FlowChild = { name: string; data: { params: Record<string, unknown> }; opts: object };
 const addedFlows: Array<{ children: FlowChild[] }> = [];
 jest.mock('bullmq', () => ({
@@ -228,7 +234,7 @@ describe('generateAndSavePdf', () => {
 
   const run = async (
     placeCount: number,
-    makePdf: () => Promise<unknown> = async () => Readable.from(['%PDF']),
+    makePdf: (params: { url: string }) => Promise<unknown> = async () => Readable.from(['%PDF']),
     photographed = placeCount,
     extra: { informationalForms?: object; delError?: Error } = {},
   ) => {
@@ -254,10 +260,12 @@ describe('generateAndSavePdf', () => {
         );
       if (action === 'requests.resolve')
         return { id: 7, createdAt: '2026-01-01', createdBy: { id: 1 } };
-      if (action === 'tools.makePdf') return makePdf();
+      if (action === 'tools.makePdf') return makePdf(params as { url: string });
       if (action === 'tools.mergePdfs') return Readable.from(['%PDF merged']);
-      if (action === 'minio.uploadFile')
-        return { path: 'temp/part', presignedUrl: 'http://minio.test/part', url: 'http://file' };
+      if (action === 'minio.uploadFile') {
+        const body = await readAll((params as { payload: NodeJS.ReadableStream }).payload);
+        return { path: 'temp/part', presignedUrl: `http://minio.test/${body}`, url: 'http://file' };
+      }
       return undefined;
     });
     const ctx = {
@@ -309,16 +317,16 @@ describe('generateAndSavePdf', () => {
       ([, params]) => (params as { url: string }).url,
     );
     expect(partUrls.map((url) => url.replace(/^.*&part=/, ''))).toEqual([
+      'informational&offset=0',
       'summary&offset=0',
       'places&offset=0',
       'places&offset=400',
-      'informational&offset=0',
     ]);
     expect(calls(call, 'tools.makePdf')[0][1]).toMatchObject({
       footer: expect.not.stringContaining('pageNumber'),
     });
     expect(calls(call, 'tools.mergePdfs')[0][1]).toMatchObject({
-      parts: Array(4).fill('http://minio.test/part'),
+      parts: Array(4).fill('http://minio.test/%PDF'),
       footer: expect.stringContaining('pageNumber'),
     });
     expect(calls(call, 'minio.removeFile')).toHaveLength(4);
@@ -336,6 +344,22 @@ describe('generateAndSavePdf', () => {
     expect(ttl).toBeGreaterThan(60 * 60);
     expect(cacher.set.mock.calls.every(([, , seconds]) => seconds === ttl)).toBe(true);
     expect(cacher.del).toHaveBeenCalledWith([key.replace('pdf.places.', 'screenshots.'), key]);
+  });
+
+  it('prints the live single observations first, yet joins the parts in document order', async () => {
+    const { call, result } = await run(401, async ({ url }) =>
+      Readable.from([url.replace(/^.*&part=/, '')]),
+    );
+    await result;
+
+    expect(calls(call, 'tools.mergePdfs')[0][1]).toMatchObject({
+      parts: [
+        'summary&offset=0',
+        'places&offset=0',
+        'places&offset=400',
+        'informational&offset=0',
+      ].map((part) => `http://minio.test/${part}`),
+    });
   });
 
   it('photographs a place approved after the screenshots were taken instead of failing', async () => {
@@ -457,5 +481,32 @@ describe('getRequestHtml', () => {
     };
 
     await expect(getRequestHtml.call(self, ctx)).rejects.toThrow('no map');
+  });
+
+  it('does not look for single observation maps an invasive extract never prints', async () => {
+    process.env.JWT_MAPS_SECRET = 'test-secret';
+    const request = { id: 7, createdAt: '2026-01-01' };
+    (getRequestData as jest.Mock).mockReset().mockResolvedValue({
+      requestDate: '2026-01-01',
+      places: [],
+      isInvasive: true,
+      informationalForms: { 3: { hash: 'forms-3', forms: [] } },
+    });
+    const cached: Record<string, unknown> = {
+      'screenshots.k': { preview: 'p' },
+      'pdf.places.k': [],
+    };
+    const self = { broker: { cacher: { get: async (key: string) => cached[key] } } };
+    const ctx = {
+      params: {
+        id: 7,
+        secret: getRequestSecret(request as unknown as Parameters<typeof getRequestSecret>[0]),
+        skey: 'k',
+      },
+      meta: {},
+      call: async () => request,
+    };
+
+    await expect(getRequestHtml.call(self, ctx)).rejects.not.toThrow('no map');
   });
 });
