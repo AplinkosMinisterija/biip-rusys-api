@@ -5,7 +5,6 @@ import { Action, Method, Service } from 'moleculer-decorators';
 import moment from 'moment';
 import { Readable } from 'stream';
 import BullMqMixin from '../mixins/bullmq.mixin';
-import { toReadableStream } from '../utils/functions';
 
 const screenshotConcurrency = Number.parseInt(process.env.SCREENSHOT_CONCURRENCY || '', 10);
 const SCREENSHOT_FOLDER = 'temp/screenshots';
@@ -55,14 +54,13 @@ export default class JobsService extends moleculer.Service {
     const { job } = ctx.locals;
 
     // Keyed by request or form ids, not by what the map shows, so a stored one may be out of date.
-    const screenshot = await ctx.call('tools.makeScreenshot', {
+    const screenshot: NodeJS.ReadableStream = await ctx.call('tools.makeScreenshot', {
       url,
       waitFor,
-      stream: true,
     });
     job?.updateProgress(50);
 
-    await this.uploadScreenshot(ctx, toReadableStream(screenshot), hash);
+    await this.uploadScreenshot(ctx, screenshot, hash);
 
     const screenshotUrl = await this.cachedScreenshotUrl(ctx, hash);
     if (!screenshotUrl) {

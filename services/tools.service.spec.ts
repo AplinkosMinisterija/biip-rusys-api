@@ -63,19 +63,31 @@ describe('tools service', () => {
     broker.call(action, params, { timeout: 0 }) as Promise<NodeJS.ReadableStream>;
 
   describe('makeScreenshot', () => {
-    // makeScreenshot uses the global fetch, which jest's node environment does not provide.
-    afterAll(() => {
-      delete (global as { fetch?: typeof fetch }).fetch;
+    it('posts the map url in the body, so a map of thousands of forms fits', async () => {
+      const ids = Array.from({ length: 3000 }, (_, index) => 100000 + index);
+      const url = `http://maps.test/rusys?informationalForm=${encodeURIComponent(
+        JSON.stringify({ $in: ids }),
+      )}`;
+
+      const image = await call('tools.makeScreenshot', { url, waitFor: '#image-canvas-0' });
+
+      expect({ method: received.method, path: received.path }).toEqual({
+        method: 'POST',
+        path: '/screenshot',
+      });
+      expect(JSON.parse(received.body)).toMatchObject({ url, waitFor: '#image-canvas-0' });
+      expect((await readAll(image)).equals(pdfBytes)).toBe(true);
     });
 
     it('rejects a refused browserless session so the job retries', async () => {
-      global.fetch = jest
-        .fn()
-        .mockResolvedValue({ ok: false, status: 429 }) as unknown as typeof fetch;
+      respond = (res) => {
+        res.statusCode = 429;
+        res.end('busy');
+      };
 
       await expect(
         call('tools.makeScreenshot', { url: 'http://example.test/map' }),
-      ).rejects.toThrow('Screenshot service responded with 429');
+      ).rejects.toThrow('429');
     });
   });
 

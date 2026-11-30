@@ -1,3 +1,4 @@
+import { Readable } from 'stream';
 import { ServiceBroker } from 'moleculer';
 import JobsService from './jobs.service';
 
@@ -73,13 +74,7 @@ describe('saveScreenshot', () => {
     const call = jest.fn(async (action: string) => {
       if (action === 'minio.fileStat')
         return { exists: true, lastModified: new Date(), presignedUrl: 'url-stored' };
-      if (action === 'tools.makeScreenshot')
-        return {
-          read: jest
-            .fn()
-            .mockResolvedValueOnce({ value: Buffer.from('jpeg'), done: false })
-            .mockResolvedValue({ done: true }),
-        };
+      if (action === 'tools.makeScreenshot') return Readable.from([Buffer.from('jpeg')]);
     });
     const ctx = {
       params: { url: 'http://maps.test/rusys?request=7', hash, waitFor: '#image-canvas-0' },
