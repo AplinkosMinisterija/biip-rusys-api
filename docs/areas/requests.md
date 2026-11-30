@@ -141,10 +141,30 @@ render from: adding a member makes a new checkbox appear in `biip-rusys-web` and
   parts and is joined in biip-tools.** `jobs.requests.service.ts › listPdfParts` splits it into
   summary / places at each offset / informational. Each part prints `getRequestHtml` with `part`
   and `offset`, with the footer's numbers off (`templates/footer.ejs`, `numbers: 'none'`).
-  `tools.mergePdfs` joins the parts with qpdf, then overlays one print of N blank pages that
-  carries only the numbers (`numbers: 'only'`, label hidden so the numbers land where Chrome
-  puts them). Chrome numbers pages per print, which is why the numbers cannot come from the
-  parts. Two parts print at a time (`PDF_PARTS_AT_ONCE`), so browserless holds ~800 places.
+  biip-tools `POST /pdf/merge` counts every part's pages, then fetches each part again, overlays
+  its numbers (from `footerHtml('only')`, label hidden) and streams it through its own
+  `utils/pdf-concat.ts › PdfConcatenator`, so tools holds one part in memory and on disk whatever
+  the total. Chrome numbers pages per print, which is why the numbers cannot come from the parts.
+  Two parts print at a time (`PDF_PARTS_AT_ONCE`), so browserless holds ~800 places.
+- **The parts must outlive the `tools.mergePdfs` call.** tools answers once it has counted them
+  and fetches each again while it streams, so `printPdfInParts` removes them only when the joined
+  stream finishes (`stream.finished`). Removing them when the call returned failed every merge on
+  HTTP 404. `tools.service.ts › endingInEof` fails a stream that ends before `%%EOF`, so a merge
+  broken mid-way is never saved as a shorter extract.
+- **The merge's limits are measured, not guessed** (2026-11-30, tools at 512M): 61,857 pages /
+  19.1 GB joined in 15 min at a 446 MiB peak and 1.4 GB of temp disk; `qpdf --check` passed.
+  qpdf itself could not do it: its join holds ~33 KB per page (2 GB for 61k), and its classic xref
+  cannot address offsets past 9.3 GB, so the file came out damaged. One Chrome print of N numbered
+  pages grows with N² (20k pages 582 s), so tools prints numbers 500 pages at a time as body text
+  placed where the footer would draw them, pixel-identical at 300 dpi (`NUMBERS_LAYOUT`, measured
+  for portrait A4 with 50px margins and the frozen `browserless/chrome:latest` fonts).
+- **Merged PDFs are not tagged.** A single print (≤400 places) carries Chrome's structure tree
+  (`/StructTreeRoot`, `/MarkInfo`); joining parts keeps `/Lang` but drops the tree.
+- **Quadratic `reduce` spreads hid in the PDF path.** `getInfomationalFormsByRequest` and
+  `getInformationalForms` spread the whole object or array per form: a request of every endangered
+  place (53,043 places, 35,359 single observations) spent 341 s there, four times per PDF. Build
+  lookups with a `Map`. The as-of history subquery also needs `placeIds` pushed into it, as
+  Postgres does not push an outer id filter through `DISTINCT ON`.
 - **Every print reads its places from one snapshot, never by offset.** Two thirds of PDFs are made
   on the request's receive day, when membership and order (the newest observation first) are
   still live: an observation approved mid-print moves its place to the front, and an offset read
