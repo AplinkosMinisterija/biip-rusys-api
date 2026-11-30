@@ -123,8 +123,8 @@ render from: adding a member makes a new checkbox appear in `biip-rusys-web` and
   pixel-identical images. The overview and informational maps keep the single-page path. Deploy
   order: maps-web → biip-tools → rusys-api.
 - **A place map is cached under `utils/screenshots.ts › placeScreenshotHash`,** an md5 of the
-  place id and its geometry in `places_with_taxonomies`. That view is what QGIS draws, and it is
-  refreshed after `places.geom`. A place can change within the hour, so the PDF looks its image up
+  place id and what QGIS draws of it (see "Only place maps are reused" below). A place can change
+  within the hour, so the PDF looks its image up
   by place id (`placeScreenshotKey`). The hash only names the object, so a mid-run change cannot
   fail the PDF. Reuse is the old 5 days in `temp/screenshots`.
 - **A screenshot only works when maps-web and qgis-server in that environment agree on layer
@@ -137,6 +137,39 @@ render from: adding a member makes a new checkbox appear in `biip-rusys-web` and
   browserless limit of 8G shared by every app. browserless's own `/pdf` also caps the print at
   180 s (fixed `protocolTimeout`). rusys-api building the HTML peaked at 319 MB for 2,217 places
   and 837 MB for 8,727.
+- **A request of more than `utils/pdf/requests.ts › PDF_PART_PLACES` (400) places prints in
+  parts and is joined in biip-tools.** `jobs.requests.service.ts › listPdfParts` splits it into
+  summary / places at each offset / informational. Each part prints `getRequestHtml` with `part`
+  and `offset`, with the footer's numbers off (`templates/footer.ejs`, `numbers: 'none'`).
+  `tools.mergePdfs` joins the parts with qpdf, then overlays one print of N blank pages that
+  carries only the numbers (`numbers: 'only'`, label hidden so the numbers land where Chrome
+  puts them). Chrome numbers pages per print, which is why the numbers cannot come from the
+  parts. Two parts print at a time (`PDF_PARTS_AT_ONCE`), so browserless holds ~800 places.
+- **Every print reads its places from one snapshot, never by offset.** Two thirds of PDFs are made
+  on the request's receive day, when membership and order (the newest observation first) are
+  still live: an observation approved mid-print moves its place to the front, and an offset read
+  would then repeat one place and skip another. `generateAndSavePdf` takes the ordered ids in one
+  query (`getPlaceScreenshotRefs`, `refsOnly` + `pdfOrder`), stores them as `pdf.places.<skey>`
+  beside `screenshots.<skey>`, and every part and the summary table take theirs by id
+  (`utils/pdf/order.ts › inSnapshotOrder`). A place that left the request since then fails the
+  part, and the job retries with a new snapshot. Both keys get `PDF_SNAPSHOT_TTL` (24 h), because
+  the cacher's default of 1 hour runs out in the middle of a large print, and are deleted at the end.
+- **A place approved while the screenshots ran has no map yet;** `photographLatePlaces` takes it
+  when printing starts instead of failing the PDF as `Empty screenshots`.
+- **Only place maps are reused,** keyed by what QGIS draws: the geometry in
+  `places_with_taxonomies`, or `undrawn` when the sris/inva layer filter (`deleted_at`,
+  `relevant_forms_count > 0`, `species_is_hidden`) hides the place. The overview and informational
+  maps are keyed by request or form ids, not by content, so `jobs.saveScreenshot` always takes them
+  fresh.
+- **biip-tools refuses to print a page that answered with an error.** Chrome prints a 404 or 500
+  like any page, so a failing `getRequestHtml` was saved as the extract. The part checks above
+  rely on this.
+- **Observations of one day are listed by form id** (`compareFormsForPdf`); the query returns
+  them in no fixed order, so two prints of the same request used to disagree.
+- A part numbers its places from `placesOffset + 1`, and only the part at offset 0 prints the
+  heading.
+- **Every section's trailing page-break sits inside that section's `if`,** so a part never
+  opens on a blank page.
 - **A BullMQ flow child takes the job settings of the service that calls `flow`,** not of the
   service that runs it (`mixins/bullmq.mixin.ts › flow`). The screenshot retries therefore live on
   the children in `jobs.requests.service.ts › initiatePdfGenerate`; `jobs.service.ts`'s own `job`
