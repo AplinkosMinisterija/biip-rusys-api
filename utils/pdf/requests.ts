@@ -201,10 +201,7 @@ export async function getPlaces(
       { timeout: 0 },
     );
 
-  const placesGeomByPlaceId: any = placesData.reduce(
-    (acc, item) => ({ ...acc, [item.placeId]: item.geom }),
-    {},
-  );
+  const placesGeomByPlaceId = new Map(placesData.map((item) => [item.placeId, item.geom]));
 
   const geomHashByPlaceId = new Map(placesData.map((item) => [item.placeId, item.geomHash]));
 
@@ -243,8 +240,8 @@ export async function getPlaces(
       hasEvolution: placeForms.some((f) => !!f.evolution),
       hasArea: placeForms.some((f) => !!f.area),
       hasActivity: placeForms.some((f) => !!f.activity),
-      coordinates: getGeometryWithTranslates(placesGeomByPlaceId[p.id]),
-      geom: placesGeomByPlaceId[p.id],
+      coordinates: getGeometryWithTranslates(placesGeomByPlaceId.get(p.id)),
+      geom: placesGeomByPlaceId.get(p.id),
       forms: placeForms
         .map((f) => getFormData(f, opts.translatesAndFormTypes))
         .sort(compareFormsForPdf),
@@ -276,10 +273,8 @@ export async function getInformationalForms(
     limit: opts.limit,
   });
 
-  const formsGeomByFormId: any = informationalForms.reduce(
-    (acc, item) => ({ ...acc, [item.formId]: item.geom }),
-    {},
-  );
+  // A spread per form copied the whole object each time: 35k forms took minutes.
+  const formsGeomByFormId = new Map(informationalForms.map((item) => [item.formId, item.geom]));
 
   const entities: Form[] = await ctx.call('forms.find', {
     query: {
@@ -305,8 +300,8 @@ export async function getInformationalForms(
 
     item.forms.push({
       ...getFormData(form, opts.translatesAndFormTypes),
-      coordinates: getGeometryWithTranslates(formsGeomByFormId[form.id]),
-      geom: formsGeomByFormId[form.id],
+      coordinates: getGeometryWithTranslates(formsGeomByFormId.get(form.id)),
+      geom: formsGeomByFormId.get(form.id),
       species: form.species,
     });
     item.hasActivity = item.hasActivity || !!form.activity;

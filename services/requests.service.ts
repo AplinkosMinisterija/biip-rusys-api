@@ -847,20 +847,15 @@ export default class RequestsService extends moleculer.Service {
 
     if (!result || !result?.length) return [];
 
-    const mapByForm = result
-      .reduce((acc, data) => [...acc, ...data], [])
-      .reduce((acc: any, item: any) => ({ ...acc, [item.id]: item.geom }), {});
+    // Spreading the whole object and array per form was quadratic: 35k forms took minutes.
+    const geomByForm = new Map<number, Geometry>();
+    for (const item of result.flat() as Array<{ id: number; geom: Geometry }>) {
+      geomByForm.set(item.id, item.geom);
+    }
 
-    return Object.keys(mapByForm).reduce(
-      (acc: any[], key: string) => [
-        ...acc,
-        {
-          formId: Number(key),
-          geom: getFeatureCollection(mapByForm[key]),
-        },
-      ],
-      [],
-    );
+    return [...geomByForm.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([formId, geom]) => ({ formId, geom: getFeatureCollection(geom) }));
   }
 
   @Action({
