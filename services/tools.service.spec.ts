@@ -107,10 +107,34 @@ describe('tools service', () => {
   });
 
   describe('mergePdfs', () => {
+    const joined = Buffer.from('%PDF-1.7 joined\nstartxref\n9\n%%EOF\n');
+    const callMerge = () =>
+      call('tools.mergePdfs', { parts: ['http://minio.test/a'], footer: '<b>n</b>' });
+
+    it('hands back a joined PDF that reaches its %%EOF', async () => {
+      respond = (res) => res.end(joined);
+
+      expect((await readAll(await callMerge())).equals(joined)).toBe(true);
+    });
+
+    it('fails a joined PDF that stops before its %%EOF, so no short extract is saved', async () => {
+      respond = (res) => res.end('%PDF-1.7 the first parts only');
+
+      await expect(readAll(await callMerge())).rejects.toThrow('%%EOF');
+    });
+
+    it('fails when tools breaks off the answer', async () => {
+      respond = (res) => {
+        res.write('%PDF-1.7 the first parts only');
+        setTimeout(() => res.destroy(), 20);
+      };
+
+      await expect(readAll(await callMerge())).rejects.toThrow();
+    });
+
     it('posts the parts to /pdf/merge with the layout makePdf prints with', async () => {
-      await readAll(
-        await call('tools.mergePdfs', { parts: ['http://minio.test/a'], footer: '<b>n</b>' }),
-      );
+      respond = (res) => res.end(joined);
+      await readAll(await callMerge());
       await readAll(await call('tools.makePdf', { url: 'http://example.test/page' }));
 
       const [merge, single] = sentBodies.splice(-2);

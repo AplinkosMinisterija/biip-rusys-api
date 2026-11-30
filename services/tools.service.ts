@@ -2,6 +2,7 @@
 
 import { IncomingMessage } from 'http';
 import moleculer, { Context } from 'moleculer';
+import { pipeline, Transform } from 'stream';
 import { Action, Method, Service } from 'moleculer-decorators';
 import { postJson, readText } from '../utils/http';
 import type { VectorExportLayerSource } from '../utils/vector-export/requests';
@@ -36,6 +37,26 @@ const PDF_LAYOUT = {
   width: 620,
   margin: { top: 50, bottom: 50, left: 50, right: 50 },
 };
+
+// tools streams the merge as it joins, and %%EOF comes only after the last part: anything shorter must not be saved.
+function endingInEof(source: NodeJS.ReadableStream) {
+  let tail = '';
+  const checked = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      tail = (tail + chunk.toString('latin1')).slice(-32);
+      done(null, chunk);
+    },
+    flush(done) {
+      done(
+        tail.trimEnd().endsWith('%%EOF')
+          ? null
+          : new Error('the joined PDF ended before its %%EOF'),
+      );
+    },
+  });
+  pipeline(source, checked, () => undefined);
+  return checked;
+}
 
 @Service({
   name: 'tools',
@@ -157,7 +178,7 @@ export default class ToolsService extends moleculer.Service {
     ctx: Context<{ parts: string[]; footer: string }>,
   ): Promise<NodeJS.ReadableStream> {
     const { parts, footer } = ctx.params;
-    return this.postToTools('/pdf/merge', { parts, footer, ...PDF_LAYOUT });
+    return endingInEof(await this.postToTools('/pdf/merge', { parts, footer, ...PDF_LAYOUT }));
   }
 
   @Action({
