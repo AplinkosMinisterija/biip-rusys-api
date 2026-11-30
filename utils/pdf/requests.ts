@@ -23,7 +23,7 @@ import { getFormsByDateAndPlaceIds } from '../db.queries';
 import { toMD5Hash } from '../functions';
 import { placeScreenshotHash } from '../screenshots';
 import { buildClassifiers, RequestClassifiers, speciesClassifiers } from './classifiers';
-import { comparePlacesForPdf, inSnapshotOrder } from './order';
+import { compareFormsForPdf, comparePlacesForPdf, inSnapshotOrder } from './order';
 import _ from 'lodash';
 
 const dateFormat = 'YYYY-MM-DD';
@@ -247,7 +247,7 @@ export async function getPlaces(
       geom: placesGeomByPlaceId[p.id],
       forms: placeForms
         .map((f) => getFormData(f, opts.translatesAndFormTypes))
-        .sort((f1, f2) => moment(f2.observedAt).diff(moment(f1.observedAt))),
+        .sort(compareFormsForPdf),
     };
   });
 
@@ -327,9 +327,7 @@ export async function getInformationalForms(
     const formsIds = mappedForms[speciesId].forms.map((f: any) => f.id).sort();
     mappedForms[speciesId].hash = toMD5Hash(`informationalForms=${formsIds.sort().join(',')}`);
 
-    mappedForms[speciesId].forms = mappedForms[speciesId].forms.sort((f1: any, f2: any) => {
-      return moment(f2.observedAt).diff(moment(f1.observedAt));
-    });
+    mappedForms[speciesId].forms = mappedForms[speciesId].forms.sort(compareFormsForPdf);
   }
 
   return mappedForms;

@@ -1,4 +1,4 @@
-import { comparePlacesForPdf, inSnapshotOrder } from './order';
+import { compareFormsForPdf, comparePlacesForPdf, inSnapshotOrder } from './order';
 
 describe('comparePlacesForPdf', () => {
   it('puts the most recently observed place first', () => {
@@ -35,3 +35,22 @@ describe('inSnapshotOrder', () => {
   });
 });
 
+describe('compareFormsForPdf', () => {
+  it('lists the latest observation first', () => {
+    const forms = [
+      { id: 1, observedAt: '2009-10-24' },
+      { id: 2, observedAt: '2010-08-01' },
+    ];
+
+    expect(forms.sort(compareFormsForPdf).map(({ id }) => id)).toEqual([2, 1]);
+  });
+
+  it('lists observations of one day in the order they were entered, whatever order the query returned', () => {
+    const forms = [
+      { id: 46432, observedAt: '2010-08-01T00:00:00.000Z' },
+      { id: 35199, observedAt: '2010-08-01T00:00:00.000Z' },
+    ];
+
+    expect(forms.sort(compareFormsForPdf).map(({ id }) => id)).toEqual([35199, 46432]);
+  });
+});
