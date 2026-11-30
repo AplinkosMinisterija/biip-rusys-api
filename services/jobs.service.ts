@@ -54,23 +54,19 @@ export default class JobsService extends moleculer.Service {
     const { url, hash, data, waitFor } = ctx.params;
     const { job } = ctx.locals;
 
-    let screenshotUrl = await this.cachedScreenshotUrl(ctx, hash);
-
+    // Keyed by request or form ids, not by what the map shows, so a stored one may be out of date.
+    const screenshot = await ctx.call('tools.makeScreenshot', {
+      url,
+      waitFor,
+      stream: true,
+    });
     job.updateProgress(50);
 
+    await this.uploadScreenshot(ctx, toReadableStream(screenshot), hash);
+
+    const screenshotUrl = await this.cachedScreenshotUrl(ctx, hash);
     if (!screenshotUrl) {
-      const screenshot = await ctx.call('tools.makeScreenshot', {
-        url,
-        waitFor,
-        stream: true,
-      });
-
-      await this.uploadScreenshot(ctx, toReadableStream(screenshot), hash);
-
-      screenshotUrl = await this.cachedScreenshotUrl(ctx, hash);
-      if (!screenshotUrl) {
-        throw new Error('Screenshot is emtpy');
-      }
+      throw new Error('Screenshot is emtpy');
     }
 
     job.updateProgress(100);
