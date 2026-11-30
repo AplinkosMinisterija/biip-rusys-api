@@ -169,6 +169,8 @@ export function getPlacesByRequestIds(
             .orderBy(`${placeHistoryTable}.placeId`)
             .orderBy(`${placeHistoryTable}.createdAt`, 'desc')
             .as('items');
+          // Postgres does not push the outer id filter through DISTINCT ON, so each chunk scanned every history.
+          if (opts?.placeIds) this.whereIn(`${placeHistoryTable}.placeId`, opts.placeIds);
         })
         .as(matchesTable);
     }
