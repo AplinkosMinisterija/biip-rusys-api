@@ -116,12 +116,27 @@ render from: adding a member makes a new checkbox appear in `biip-rusys-web` and
   inside it. Dump the parts, make each valid, then union them.
 - **`ST_Intersects` may throw only when one side is prepared** (one request against many places):
   a per-pair loop over the same geometries passes. Reproduce with the real join, not a loop.
-- **The PDF needs one maps-web screenshot per place and per informational group,** each a full page
-  load in browserless (~5 s, measured 2026-11-27); a direct QGIS WMS GetMap of the same bbox takes
-  ~0.2 s. A screenshot only works when maps-web and qgis-server in that environment agree on layer
-  names: a maps-web release ahead of qgis-server makes QGIS answer `LayerNotDefined`, every place
+- **Place maps are taken 25 at a time in one loaded maps-web page.** `initiatePdfGenerate` queues
+  `jobs.saveScreenshots` chunks. They call biip-tools `POST /screenshot/batch`, which loads
+  `?screenshot=1&batch=1&place=<first>` and switches places with `window.__screenshotBatch.show`.
+  This takes ~1.2–1.5 s per place, against ~4.7 s for a fresh page (measured 2026-11-27), with
+  pixel-identical images. The overview and informational maps keep the single-page path. Deploy
+  order: maps-web → biip-tools → rusys-api.
+- **A place map is cached under `utils/screenshots.ts › placeScreenshotHash`,** an md5 of the
+  place id and its geometry in `places_with_taxonomies`. That view is what QGIS draws, and it is
+  refreshed after `places.geom`. A place can change within the hour, so the PDF looks its image up
+  by place id (`placeScreenshotKey`). The hash only names the object, so a mid-run change cannot
+  fail the PDF. Reuse is the old 5 days in `temp/screenshots`.
+- **A screenshot only works when maps-web and qgis-server in that environment agree on layer
+  names.** A maps-web release ahead of qgis-server makes QGIS answer `LayerNotDefined`, every place
   screenshot fails, and the PDF ends as `Empty screenshots` hours later. The overview
   (`request=`) screenshot does not call `mapLayers.zoom(rusysService.id)`, so it alone survives.
+- **A large PDF is bounded by the print, not by the screenshots.** For request 248 (2,217 places,
+  measured locally 2026-11-27): the print took 594 s, the file was 735 MB, and browserless peaked
+  at ~10 GB. That is ~4.5 MB per place, mostly decoded 1280×720 images, against a production
+  browserless limit of 8G shared by every app. browserless's own `/pdf` also caps the print at
+  180 s (fixed `protocolTimeout`). rusys-api building the HTML peaked at 319 MB for 2,217 places
+  and 837 MB for 8,727.
 - **A BullMQ flow child takes the job settings of the service that calls `flow`,** not of the
   service that runs it (`mixins/bullmq.mixin.ts › flow`). The screenshot retries therefore live on
   the children in `jobs.requests.service.ts › initiatePdfGenerate`; `jobs.service.ts`'s own `job`

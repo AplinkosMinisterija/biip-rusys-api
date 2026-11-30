@@ -71,6 +71,33 @@ describe('tools service', () => {
     });
   });
 
+  describe('makeScreenshots', () => {
+    const batch = {
+      url: 'http://maps.test/rusys?screenshot=1&batch=1&place=1',
+      items: [{ place: 1 }, { place: 2 }],
+    };
+
+    it('posts the batch to /screenshot/batch and returns the images', async () => {
+      respond = (res) => res.end(JSON.stringify({ images: ['a', 'b'] }));
+
+      await expect(call('tools.makeScreenshots', batch)).resolves.toEqual({ images: ['a', 'b'] });
+      expect({
+        method: received.method,
+        path: received.path,
+        body: JSON.parse(received.body),
+      }).toEqual({ method: 'POST', path: '/screenshot/batch', body: batch });
+    });
+
+    it('rejects with the status of a failing batch', async () => {
+      respond = (res) => {
+        res.statusCode = 502;
+        res.end('Screenshot batch failed with 400');
+      };
+
+      await expect(call('tools.makeScreenshots', batch)).rejects.toThrow('502');
+    });
+  });
+
   describe('makePdf', () => {
     it('posts the page to /pdf and hands back the pdf bytes as a node stream', async () => {
       const pdf = await call('tools.makePdf', {

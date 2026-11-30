@@ -1,5 +1,6 @@
 'use strict';
 
+import _ from 'lodash';
 import moleculer, { Context } from 'moleculer';
 import { Action, Service } from 'moleculer-decorators';
 import moment from 'moment';
@@ -15,6 +16,7 @@ import {
   getRequestData,
 } from '../utils/pdf/requests';
 import { getObservationFormProperties, getRequestFolderName, LKS_94_CRS } from '../utils/requests';
+import { placeScreenshotKey } from '../utils/screenshots';
 import { AuthType } from './api.service';
 import { Request } from './requests.service';
 import { Tenant } from './tenants.service';
@@ -27,6 +29,53 @@ export function getRequestSecret(request: Request) {
     process.env.JWT_MAPS_SECRET,
   );
 }
+const PLACE_SCREENSHOT_CHUNK = 25;
+
+// BullMQ reads rdof and retries from each child's own options; without rdof a failed child strands the parent.
+const SCREENSHOT_JOB_OPTIONS = {
+  removeDependencyOnFailure: true,
+  attempts: 3,
+  backoff: { type: 'exponential', delay: 2000 },
+};
+
+// A place's hash can change while its PDF is being made, so its image is looked up by place.
+export function toScreenshotsByHash(values: unknown[]): Record<string, string> {
+  const byHash: Record<string, string> = {};
+  for (const { hash, url, place } of values.flat() as Array<{
+    hash: string;
+    url: string;
+    place?: number;
+  }>) {
+    byHash[place ? placeScreenshotKey(place) : hash] = url;
+  }
+  return byHash;
+}
+
+export function findEmptyScreenshots(
+  requestData: {
+    previewScreenshotHash: string;
+    places: Array<{ id: number }>;
+    informationalForms: Record<string, { hash: string; forms?: Array<{ id: number }> }>;
+  },
+  screenshots: Record<string, string>,
+) {
+  const empty: { request?: boolean; places?: number[]; informationalForms?: number[][] } = {};
+
+  if (requestData.places.length && !screenshots[requestData.previewScreenshotHash]) {
+    empty.request = true;
+  }
+
+  const places = requestData.places.filter(({ id }) => !screenshots[placeScreenshotKey(id)]);
+  if (places.length) empty.places = places.map(({ id }) => id);
+
+  const forms = Object.values(requestData.informationalForms).filter(
+    ({ hash }) => !screenshots[hash],
+  );
+  if (forms.length) empty.informationalForms = forms.map((item) => item.forms?.map((f) => f.id));
+
+  return empty;
+}
+
 @Service({
   name: 'jobs.requests',
   mixins: [BullMqMixin],
@@ -59,39 +108,14 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const childrenValues = await job.getChildrenValues();
 
-    const screenshotsByHash: any = Object.values(childrenValues).reduce(
-      (acc: any, item: any) => ({
-        ...acc,
-        [item.hash]: item.url,
-      }),
-      {},
-    );
+    const screenshotsByHash = toScreenshotsByHash(Object.values(childrenValues));
 
     const requestData = await getRequestData(ctx, id);
-
-    const emptyScreenshots: any = {};
 
     const placesCount = requestData?.places?.length || 0;
     const informationalFormsCount = Object.keys(requestData?.informationalForms)?.length || 0;
 
-    // general preview screenshot should be in place when there are places
-    if (!!placesCount && !screenshotsByHash[requestData.previewScreenshotHash]) {
-      emptyScreenshots.request = id;
-    }
-
-    requestData?.places.forEach((p) => {
-      if (!screenshotsByHash[p.hash]) {
-        emptyScreenshots.places = emptyScreenshots.places || [];
-        emptyScreenshots.places.push(p.id);
-      }
-    });
-
-    Object.values(requestData?.informationalForms).forEach((value) => {
-      if (!screenshotsByHash[value.hash]) {
-        emptyScreenshots.informationalForms = emptyScreenshots.informationalForms || [];
-        emptyScreenshots.informationalForms.push(value.forms?.map((f: any) => f.id));
-      }
-    });
+    const emptyScreenshots = findEmptyScreenshots(requestData, screenshotsByHash);
 
     if (Object.keys(emptyScreenshots).length) {
       throwValidationError('Empty screenshots', {
@@ -321,16 +345,7 @@ export default class JobsRequestsService extends moleculer.Service {
     });
     params.delete('request');
 
-    // add all places
-    requestData?.places.forEach((place) => {
-      params.set('place', `${place.id}`);
-      data.push({
-        url: getUrl(params),
-        hash: place.hash,
-      });
-    });
-
-    params.delete('place');
+    const placesUrl = getUrl(params);
 
     // add all informational forms by species
     Object.values(requestData?.informationalForms).forEach((item) => {
@@ -347,20 +362,20 @@ export default class JobsRequestsService extends moleculer.Service {
       });
     });
 
-    const childrenJobs = data.map((item) => ({
-      params: { ...item, waitFor: '#image-canvas-0' },
-      name: 'jobs',
-      action: 'saveScreenshot',
-      // BullMQ reads `rdof` from the failing child's own options, not from the
-      // parent's. On the parent it is a no-op and a failed screenshot leaves
-      // `generateAndSavePdf` in `waiting-children` forever.
-      // A child takes the caller's job settings unless it carries its own.
-      options: {
-        removeDependencyOnFailure: true,
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 2000 },
-      },
-    }));
+    const childrenJobs = [
+      ...data.map((item) => ({
+        params: { ...item, waitFor: '#image-canvas-0' },
+        name: 'jobs',
+        action: 'saveScreenshot',
+        options: SCREENSHOT_JOB_OPTIONS,
+      })),
+      ..._.chunk(requestData?.places, PLACE_SCREENSHOT_CHUNK).map((places) => ({
+        params: { url: placesUrl, places: places.map(({ id, hash }) => ({ id, hash })) },
+        name: 'jobs',
+        action: 'saveScreenshots',
+        options: SCREENSHOT_JOB_OPTIONS,
+      })),
+    ];
 
     return this.flow(ctx, 'jobs.requests', 'generateAndSavePdf', { id }, childrenJobs);
   }
@@ -453,7 +468,7 @@ export default class JobsRequestsService extends moleculer.Service {
 
     // set screenshots for places
     requestData?.places.forEach((p) => {
-      p.screenshot = screenshotsByHash[p.hash] || '';
+      p.screenshot = screenshotsByHash[placeScreenshotKey(p.id)] || '';
     });
 
     // set screenshots for informational forms

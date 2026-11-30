@@ -1,5 +1,6 @@
 'use strict';
 
+import { IncomingMessage } from 'http';
 import moleculer, { Context } from 'moleculer';
 import { Action, Method, Service } from 'moleculer-decorators';
 import { postJson, readText } from '../utils/http';
@@ -99,6 +100,22 @@ export default class ToolsService extends moleculer.Service {
   @Action({
     params: {
       url: 'string',
+      items: { type: 'array', min: 1, items: 'object' },
+    },
+    visibility: 'protected',
+    timeout: 0,
+  })
+  async makeScreenshots(
+    ctx: Context<{ url: string; items: object[] }>,
+  ): Promise<{ images: string[] }> {
+    const { url, items } = ctx.params;
+    const response = await this.postToTools('/screenshot/batch', { url, items });
+    return JSON.parse(await readText(response));
+  }
+
+  @Action({
+    params: {
+      url: 'string',
       footer: {
         type: 'string',
         optional: true,
@@ -171,7 +188,7 @@ export default class ToolsService extends moleculer.Service {
   }
 
   @Method
-  async postToTools(path: string, body: unknown): Promise<NodeJS.ReadableStream> {
+  async postToTools(path: string, body: unknown): Promise<IncomingMessage> {
     const response = await postJson(`${this.toolsHost()}${path}`, body);
     const status = response.statusCode || 0;
 

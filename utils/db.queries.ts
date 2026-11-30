@@ -115,7 +115,13 @@ export function getPlacesByRequestIds(
   const placesTable = 'places';
 
   const query = knex
-    .select(`${placesTable}.id`)
+    .select(
+      `${placesTable}.id`,
+      // QGIS draws a place from this view, which is refreshed only after places.geom is written.
+      knex.raw(
+        `coalesce((select md5(ST_AsBinary(drawn.geom)) from places_with_taxonomies drawn where drawn.id = ${placesTable}.id), md5(ST_AsBinary(${placesTable}.geom))) as geom_hash`,
+      ),
+    )
     .from(requestsTable)
     .whereIn(`${requestsTable}.id`, ids)
     .where(knex.raw(`${placesTable}.species_id in ('${species.join("','")}')`))
