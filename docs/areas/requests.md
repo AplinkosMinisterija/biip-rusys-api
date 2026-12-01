@@ -137,10 +137,39 @@ render from: adding a member makes a new checkbox appear in `biip-rusys-web` and
   browserless limit of 8G shared by every app. browserless's own `/pdf` also caps the print at
   180 s (fixed `protocolTimeout`). rusys-api building the HTML peaked at 319 MB for 2,217 places
   and 837 MB for 8,727.
-- **A request of more than `utils/pdf/requests.ts › PDF_PART_PLACES` (400) places prints in
-  parts and is joined in biip-tools.** `jobs.requests.service.ts › listPdfParts` splits it into
-  summary / places at each offset / informational. Each part prints `getRequestHtml` with `part`
-  and `offset`, with the footer's numbers off (`templates/footer.ejs`, `numbers: 'none'`).
+- **Chrome cannot print a document of roughly 40k table rows** (measured 2026-12-01 in
+  `browserless/chrome:latest` at 16G: 30k rows / 883 pages print in 109 s, 44k and 88k fail with
+  `Page.printToPDF: Printing failed` at 8 GB). `pageRanges` does not help (the first 500 pages of
+  the 88k document fail too), and neither do many small `<table>`s in one document. So nothing may
+  put more than ~30k rows into one print, which is what `utils/pdf/parts.ts` enforces:
+  - the summary (every place, then every single observation, as one run of rows) prints in windows
+    of `PDF_PART_SUMMARY_ROWS` (15k) when it has more; then every window's tables get the same
+    fixed column widths (`fixedWidths`, `<colgroup>`), a hidden spacer row keeps the stripes in
+    step, and each window but the last ends on a part-filled page (decided 2026-12-01);
+  - single observations print in parts of up to `PDF_PART_INFORMATIONAL_FORMS` (2,000) forms,
+    never splitting a species (`chunkInformationalSpecies`). Each species starts a page, so these
+    parts join with no visible seam; `informationalOffset` numbers a later part on.
+  The species split and the summary's list rows are snapshotted beside the place ids
+  (`pdf.informational.<skey>`, `pdf.informationalRows.<skey>`).
+- **A nested `ctx.call` inside `getRequestHtml` still defaults to the broker's 10 s**, even though
+  the action itself has `timeout: 0`. Reading every single observation of all of Lithuania
+  (`getInfomationalFormsByRequest`, then `forms.find` populating `source`) passed locally and failed
+  on dev with 514 `Calling 'forms.settings.sources.resolve' is skipped because timeout reached`.
+  Pass `{ timeout: 0 }` to any call whose work grows with the request.
+- **A failed extract is recorded, not left "kuriamas" forever.** `mixins/bullmq.mixin.ts` emits
+  `jobs.exhausted` from the Worker's `failed` event when a job fails its last attempt (BullMQ 4
+  counts the failed attempt in `attemptsMade`) or stalls twice (that failure never reaches the
+  processor, so a `try/catch` there misses the killed container). `requests.service.ts` maps the
+  job to its format (`GENERATED_DOCUMENTS › job`) and `setDocumentFailed` adds or removes it in one
+  SQL statement: SHP/GDB/GPKG exhaust within seconds of each other when tools restarts, and a
+  read-then-write lost marks. Saving the file or `POST /requests/:id/generate/<format>` clears it.
+  A failure before this release (prod has many) left no mark: those requests need the generation
+  started again.
+- **A request of more than `utils/pdf/requests.ts › PDF_PART_PLACES` (400) places, or more than
+  one single-observation part, prints in parts and is joined in biip-tools.**
+  `jobs.requests.service.ts › listPdfParts` splits it into summary windows / places at each offset /
+  informational parts. Each part prints `getRequestHtml` with `part` and `offset`, with the footer's
+  numbers off (`templates/footer.ejs`, `numbers: 'none'`).
   biip-tools `POST /pdf/merge` counts every part's pages, then fetches each part again, overlays
   its numbers (from `footerHtml('only')`, label hidden) and streams it through its own
   `utils/pdf-concat.ts › PdfConcatenator`, so tools holds one part in memory and on disk whatever
