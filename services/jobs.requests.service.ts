@@ -22,6 +22,13 @@ import {
   REQUEST_PDF_PARTS,
   RequestPdfPart,
 } from '../utils/pdf/requests';
+import {
+  chunkInformationalSpecies,
+  InformationalListRow,
+  PDF_PART_SUMMARY_ROWS,
+  summaryWindow,
+  toInformationalListRows,
+} from '../utils/pdf/parts';
 import { getObservationFormProperties, getRequestFolderName, LKS_94_CRS } from '../utils/requests';
 import { placeScreenshotKey } from '../utils/screenshots';
 import { AuthType } from './api.service';
@@ -83,9 +90,18 @@ export function findEmptyScreenshots(
   return empty;
 }
 
-function requireSnapshot(placeIds: number[] | undefined, part: RequestPdfPart) {
-  if (!placeIds) throw new Error(`A ${part} part is printed only from its PDF's place snapshot`);
-  return placeIds;
+function requireSnapshot<T>(snapshot: T | undefined, part: RequestPdfPart) {
+  if (!snapshot) throw new Error(`A ${part} part is printed only from its PDF's snapshot`);
+  return snapshot;
+}
+
+function informationalChunkAt(chunks: number[][], offset: number) {
+  let start = 0;
+  for (const chunk of chunks) {
+    if (start === offset) return chunk;
+    start += chunk.length;
+  }
+  throw new Error(`No informational part starts at species ${offset}`);
 }
 
 export async function getRequestPdfData(
@@ -94,16 +110,38 @@ export async function getRequestPdfData(
   part?: RequestPdfPart,
   offset = 0,
   placeIds?: number[],
+  informationalChunks?: number[][],
+  informationalRows?: InformationalListRow[],
 ) {
   if (part === 'summary') {
     const snapshot = requireSnapshot(placeIds, part);
-    const data = await getRequestData(ctx, id, { loadPlaces: false });
-    const places = await getPlaceTableRows(ctx, id, {
-      date: data.requestDate,
-      translatesAndFormTypes: data.translates,
-      placeIds: snapshot,
+    const listRows = requireSnapshot(informationalRows, part);
+    const summary = summaryWindow(offset, snapshot.length, listRows.length);
+    const data = await getRequestData(ctx, id, {
+      loadPlaces: false,
+      loadInformationalForms: false,
+      loadLegend: offset === 0,
     });
-    return { ...data, places, sections: { summary: true }, placesOffset: 0 };
+    const placeIdsInWindow = snapshot.slice(offset, summary.end);
+    const places = placeIdsInWindow.length
+      ? await getPlaceTableRows(ctx, id, {
+          date: data.requestDate,
+          translatesAndFormTypes: data.translates,
+          placeIds: placeIdsInWindow,
+        })
+      : [];
+    return {
+      ...data,
+      places,
+      informationalRows: listRows.slice(
+        summary.informationalOffset,
+        Math.max(0, summary.end - snapshot.length),
+      ),
+      summary,
+      sections: { summary: true },
+      placesOffset: 0,
+      informationalOffset: 0,
+    };
   }
 
   if (part === 'places') {
@@ -113,26 +151,42 @@ export async function getRequestPdfData(
       loadInformationalForms: false,
       placeIds: snapshot.slice(offset, offset + PDF_PART_PLACES),
     });
-    return { ...data, sections: { places: true }, placesOffset: offset };
+    return { ...data, sections: { places: true }, placesOffset: offset, informationalOffset: 0 };
   }
 
   if (part === 'informational') {
-    const data = await getRequestData(ctx, id, { loadPlaces: false, loadLegend: false });
+    const chunks = requireSnapshot(informationalChunks, part);
+    const species = informationalChunkAt(chunks, offset);
+    const data = await getRequestData(ctx, id, {
+      loadPlaces: false,
+      loadLegend: false,
+      informationalSpecies: species,
+    });
+    // A species left without forms would close up the numbering and could print an empty part.
+    const gone = species.filter((speciesId) => !data.informationalForms?.[speciesId]);
+    if (gone.length) {
+      throw new Error(`Species ${gone.join(', ')} have no single observations since the snapshot`);
+    }
     return {
       ...data,
       places: [] as typeof data.places,
       sections: { informational: true },
       placesOffset: 0,
+      informationalOffset: offset,
     };
   }
 
   const data = placeIds
     ? await getRequestData(ctx, id, { placeIds })
     : await getRequestData(ctx, id);
+  const rows = data.isInvasive ? [] : toInformationalListRows(data.informationalForms);
   return {
     ...data,
+    informationalRows: rows,
+    summary: summaryWindow(0, data.places.length, rows.length),
     sections: { summary: true, places: true, informational: true },
     placesOffset: 0,
+    informationalOffset: 0,
   };
 }
 
@@ -191,12 +245,30 @@ const PDF_SNAPSHOT_TTL = 24 * 60 * 60;
 // The bucket expires this prefix after 7 days, which is also the presigned url's life.
 const PDF_PART_FOLDER = 'temp';
 
-export function listPdfParts(placesCount: number, withInformational: boolean) {
+export function listPdfParts(
+  placesCount: number,
+  informationalChunks: number[][],
+  informationalRowsCount: number,
+) {
   const parts: Array<{ part: RequestPdfPart; offset: number }> = [{ part: 'summary', offset: 0 }];
+  const summaryRows = placesCount + informationalRowsCount;
+  if (summaryRows > PDF_PART_SUMMARY_ROWS) {
+    for (
+      let offset = PDF_PART_SUMMARY_ROWS;
+      offset < summaryRows;
+      offset += PDF_PART_SUMMARY_ROWS
+    ) {
+      parts.push({ part: 'summary', offset });
+    }
+  }
   for (let offset = 0; offset < placesCount; offset += PDF_PART_PLACES) {
     parts.push({ part: 'places', offset });
   }
-  if (withInformational) parts.push({ part: 'informational', offset: 0 });
+  let species = 0;
+  for (const chunk of informationalChunks) {
+    parts.push({ part: 'informational', offset: species });
+    species += chunk.length;
+  }
   return parts;
 }
 
@@ -256,12 +328,22 @@ export default class JobsRequestsService extends moleculer.Service {
 
     const screenshotsKey = `screenshots.${screenshotsHash}`;
     const placesKey = `pdf.places.${screenshotsHash}`;
+    const informationalKey = `pdf.informational.${screenshotsHash}`;
+    const informationalRowsKey = `pdf.informationalRows.${screenshotsHash}`;
+    const informationalChunks = requestData.isInvasive
+      ? []
+      : chunkInformationalSpecies(requestData.informationalForms);
+    const informationalRows = requestData.isInvasive
+      ? []
+      : toInformationalListRows(requestData.informationalForms);
     await this.broker.cacher.set(screenshotsKey, screenshotsByHash, PDF_SNAPSHOT_TTL);
     await this.broker.cacher.set(
       placesKey,
       places.map((place) => place.id),
       PDF_SNAPSHOT_TTL,
     );
+    await this.broker.cacher.set(informationalKey, informationalChunks, PDF_SNAPSHOT_TTL);
+    await this.broker.cacher.set(informationalRowsKey, informationalRows, PDF_SNAPSHOT_TTL);
 
     const secret = getRequestSecret(request);
 
@@ -272,12 +354,14 @@ export default class JobsRequestsService extends moleculer.Service {
 
     try {
       const pdf: NodeJS.ReadableStream =
-        placesCount <= PDF_PART_PLACES
+        placesCount <= PDF_PART_PLACES &&
+        informationalChunks.length <= 1 &&
+        placesCount + informationalRows.length <= PDF_PART_SUMMARY_ROWS
           ? await ctx.call('tools.makePdf', { url: htmlUrl(), footer: footerHtml() })
           : await this.printPdfInParts(
               ctx,
               id,
-              listPdfParts(placesCount, !requestData.isInvasive),
+              listPdfParts(placesCount, informationalChunks, informationalRows.length),
               htmlUrl,
               footerHtml,
             );
@@ -312,7 +396,7 @@ export default class JobsRequestsService extends moleculer.Service {
     } finally {
       // Both keys expire anyway; a failed removal must not redo a PDF that is already saved.
       await this.broker.cacher
-        .del([screenshotsKey, placesKey])
+        .del([screenshotsKey, placesKey, informationalKey, informationalRowsKey])
         .catch((error: unknown) => this.logger.warn('PDF snapshot not removed', error));
     }
   }
@@ -596,19 +680,41 @@ export default class JobsRequestsService extends moleculer.Service {
 
     let screenshotsByHash: any = {};
     let placeIds: number[] | undefined;
+    let informationalChunks: number[][] | undefined;
+    let informationalRows: InformationalListRow[] | undefined;
 
     if (screenshotsRedisKey !== 'admin_preview') {
       screenshotsByHash = await this.broker.cacher.get(`screenshots.${screenshotsRedisKey}`);
       const cachedPlaceIds: unknown = await this.broker.cacher.get(
         `pdf.places.${screenshotsRedisKey}`,
       );
+      // The row list runs to megabytes; only the parts that print from a key read it.
+      const cachedChunks: unknown =
+        part === 'informational' &&
+        (await this.broker.cacher.get(`pdf.informational.${screenshotsRedisKey}`));
+      const cachedRows: unknown =
+        part === 'summary' &&
+        (await this.broker.cacher.get(`pdf.informationalRows.${screenshotsRedisKey}`));
       placeIds = Array.isArray(cachedPlaceIds) ? cachedPlaceIds : undefined;
-      if (!screenshotsByHash || !placeIds) {
+      informationalChunks = Array.isArray(cachedChunks) ? cachedChunks : undefined;
+      informationalRows = Array.isArray(cachedRows) ? cachedRows : undefined;
+      const partSnapshotMissing =
+        (part === 'informational' && !informationalChunks) ||
+        (part === 'summary' && !informationalRows);
+      if (!screenshotsByHash || !placeIds || partSnapshotMissing) {
         return throwNotFoundError('This PDF snapshot has expired');
       }
     }
 
-    const requestData = await getRequestPdfData(ctx, id, part, offset, placeIds);
+    const requestData = await getRequestPdfData(
+      ctx,
+      id,
+      part,
+      offset,
+      placeIds,
+      informationalChunks,
+      informationalRows,
+    );
 
     const isPrint = screenshotsRedisKey !== 'admin_preview';
     const screenshotOf = (key: string) => {

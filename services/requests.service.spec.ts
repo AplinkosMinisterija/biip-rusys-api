@@ -10,6 +10,7 @@ jest.mock('../utils/pdf/requests', () => ({
 
 import { notifyOnFileGenerated } from '../utils/mails';
 import { getRequestData } from '../utils/pdf/requests';
+import * as dbQueries from '../utils/db.queries';
 import { LKS_94_CRS } from '../utils/requests';
 import { ServiceBroker } from 'moleculer';
 import { EndpointType } from '../types';
@@ -487,5 +488,40 @@ describe('getGeojson', () => {
     const geojson = await buildGeojson();
 
     expect(geojson.features.map((item) => 'crs' in item.geometry)).toEqual([false, false, false]);
+  });
+});
+
+describe('getInfomationalFormsByRequest', () => {
+  type GetInformational = (
+    this: unknown,
+    ctx: {
+      params: { id: number; date: string; species?: number[] };
+      call: (action: string, params?: unknown) => Promise<unknown>;
+    },
+  ) => Promise<unknown>;
+  const { getInfomationalFormsByRequest } = RequestsService.prototype as unknown as {
+    getInfomationalFormsByRequest: GetInformational;
+  };
+
+  const speciesQueried = async (species?: number[]) => {
+    const query = jest.spyOn(dbQueries, 'getInformationalFormsByRequestIds').mockResolvedValue([]);
+    await getInfomationalFormsByRequest.call(
+      {},
+      {
+        params: { id: 7, date: '2026-01-01', species },
+        call: async () => [{ id: 7, inheritedSpecies: [1, 2, 3] }],
+      },
+    );
+    const queried = query.mock.calls[0][1];
+    query.mockRestore();
+    return queried;
+  };
+
+  it('reads every species of the request by default', async () => {
+    expect(await speciesQueried()).toEqual([1, 2, 3]);
+  });
+
+  it("reads only the asked species, and never one outside the request's own", async () => {
+    expect(await speciesQueried([3, 9])).toEqual([3]);
   });
 });

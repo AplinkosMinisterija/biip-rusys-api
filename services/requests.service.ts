@@ -820,15 +820,22 @@ export default class RequestsService extends moleculer.Service {
       },
       limit: 'number|convert|optional',
       offset: 'number|convert|optional',
+      species: { type: 'array', items: { type: 'number', convert: true }, optional: true },
     },
     // cache: {
     //   keys: ['id', 'date'],
     // },
   })
   async getInfomationalFormsByRequest(
-    ctx: Context<{ id: number | number[]; date: string; limit?: number; offset?: number }>,
+    ctx: Context<{
+      id: number | number[];
+      date: string;
+      limit?: number;
+      offset?: number;
+      species?: number[];
+    }>,
   ) {
-    const { id, date, offset, limit } = ctx.params;
+    const { id, date, offset, limit, species } = ctx.params;
     const ids = Array.isArray(id) ? id : [id];
 
     const requests: Request[] = await ctx.call('requests.resolve', {
@@ -838,10 +845,14 @@ export default class RequestsService extends moleculer.Service {
 
     const result = await Promise.all(
       requests.map((request) =>
-        getInformationalFormsByRequestIds([request.id], request.inheritedSpecies, date, {
-          offset,
-          limit,
-        }),
+        getInformationalFormsByRequestIds(
+          [request.id],
+          species
+            ? (request.inheritedSpecies ?? []).filter((speciesId) => species.includes(speciesId))
+            : request.inheritedSpecies,
+          date,
+          { offset, limit },
+        ),
       ),
     );
 
