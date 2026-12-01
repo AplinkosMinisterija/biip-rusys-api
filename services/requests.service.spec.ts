@@ -280,6 +280,7 @@ describe('saveGeneratedFile', () => {
   const saveWith = async (updated: Partial<Request>) => {
     const notified: unknown[][] = [];
     const self = {
+      setDocumentFailed: jest.fn(),
       updateEntity: jest.fn().mockResolvedValue({ id: 42, ...updated }),
       sendNotificationOnFileGenerated: (...args: unknown[]) => {
         notified.push(args);
@@ -305,6 +306,15 @@ describe('saveGeneratedFile', () => {
     });
   });
 
+  it('clears a failure of its own format before saving the file', async () => {
+    const { self } = await saveWith({ generatedFileShp: 'http://x/f.zip' });
+
+    expect(self.setDocumentFailed.mock.calls[0].slice(1)).toEqual([42, 'SHP', false]);
+    expect(self.setDocumentFailed.mock.invocationCallOrder[0]).toBeLessThan(
+      self.updateEntity.mock.invocationCallOrder[0],
+    );
+  });
+
   it('asks for the mail when this is the only generated file', async () => {
     const { notified } = await saveWith({ generatedFileShp: 'http://x/f.zip' });
 
@@ -321,6 +331,7 @@ describe('saveGeneratedFile', () => {
   });
   it('keeps a saved file when the notification fails, instead of failing the job', async () => {
     const self = {
+      setDocumentFailed: jest.fn(),
       updateEntity: jest.fn().mockResolvedValue({ id: 42, generatedFileShp: 'http://x/f.zip' }),
       sendNotificationOnFileGenerated: jest.fn().mockRejectedValue(new Error('postmark down')),
       logger: { error: jest.fn() },
@@ -362,6 +373,139 @@ describe('initiateDocumentGenerate', () => {
       result: { generating: false },
       calls: ['requests.resolve'],
     });
+  });
+});
+
+describe('initiateDocumentGenerate after a failure', () => {
+  it('clears the failure of the format once it is queued again', async () => {
+    const failed = { ...approvedRequest, failedDocuments: ['PDF', 'SHP'] } as Request;
+    const queued: string[] = [];
+    const call = jest.fn(async (action: string) => {
+      if (action === 'requests.resolve') return failed;
+      queued.push(action);
+      return { job: { id: 'j1' } };
+    });
+    const self = { setDocumentFailed: jest.fn(async () => expect(queued).toHaveLength(1)) };
+
+    const result = await initiateDocumentGenerate.call(
+      self,
+      { params: { id: 42 }, call },
+      RequestDocumentType.PDF,
+      'jobs.requests.initiatePdfGenerate',
+    );
+
+    expect(result).toEqual({ generating: true });
+    expect(self.setDocumentFailed.mock.calls[0].slice(1)).toEqual([42, 'PDF', false]);
+  });
+});
+
+describe('setDocumentFailed', () => {
+  type SetDocumentFailed = (
+    this: unknown,
+    ctx: unknown,
+    id: number,
+    documentType: string,
+    failed: boolean,
+  ) => Promise<void>;
+  const { setDocumentFailed } = RequestsService.prototype as unknown as {
+    setDocumentFailed: SetDocumentFailed;
+  };
+  type Statement = {
+    whereRaw?: unknown[];
+    whereNull?: string;
+    update: Record<string, { sql: string }>;
+  };
+
+  const run = async (
+    stored: Partial<Request> | undefined,
+    documentType: string,
+    failed: boolean,
+  ) => {
+    const statements: Statement[] = [];
+    let statement: Statement = { update: {} };
+    const builder = {
+      where() {
+        statement = { update: {} };
+        return builder;
+      },
+      whereRaw(...args: unknown[]) {
+        statement.whereRaw = args;
+        return builder;
+      },
+      whereNull(column: string) {
+        statement.whereNull = column;
+        return builder;
+      },
+      async update(values: Record<string, { sql: string }>) {
+        statement.update = values;
+        statements.push(statement);
+      },
+    };
+    const knex = Object.assign(() => builder.where(), {
+      raw: (sql: string, bindings: unknown[]) => ({ sql, bindings }),
+    });
+    const self = {
+      getAdapter: async () => ({
+        client: knex,
+        findById: async () => (stored ? { id: 42, ...stored } : undefined),
+      }),
+      _entityChanged: jest.fn(),
+    };
+    await setDocumentFailed.call(self, {}, 42, documentType, failed);
+    return { statements, changed: self._entityChanged.mock.calls.length };
+  };
+
+  it('appends the format in one statement, guarded against a second append', async () => {
+    const { statements, changed } = await run({ failedDocuments: ['SHP'] }, 'PDF', true);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].whereRaw?.[1]).toEqual(['PDF']);
+    expect(statements[0].whereNull).toBe('generatedFile');
+    expect(statements[0].update.failedDocuments.sql).toContain('|| to_jsonb(?::text)');
+    expect(changed).toBe(1);
+  });
+
+  it('removes the format in one statement', async () => {
+    const { statements } = await run({ failedDocuments: ['PDF', 'SHP'] }, 'PDF', false);
+
+    expect(statements[0].update.failedDocuments.sql).toContain('- ?::text');
+  });
+
+  it('writes nothing when the mark is already as asked, or the request is gone', async () => {
+    expect((await run({ failedDocuments: ['PDF'] }, 'PDF', true)).statements).toEqual([]);
+    expect((await run({}, 'PDF', false)).statements).toEqual([]);
+    expect((await run(undefined, 'PDF', true)).statements).toEqual([]);
+  });
+
+  it('never marks a format failed once its file is saved, whichever job ran out later', async () => {
+    expect((await run({ generatedFile: 'http://x/israsas.pdf' }, 'PDF', true)).statements).toEqual(
+      [],
+    );
+  });
+});
+
+describe('jobs.exhausted', () => {
+  type Exhausted = (
+    this: unknown,
+    ctx: { params: { action: string; params?: { id?: number } } },
+  ) => Promise<void>;
+  const exhausted = (RequestsService.prototype as unknown as Record<string, Exhausted>)[
+    'jobs.exhausted'
+  ];
+
+  const exhaust = async (action: string) => {
+    const self = { setDocumentFailed: jest.fn() };
+    await exhausted.call(self, { params: { action, params: { id: 42 } } });
+    return self.setDocumentFailed.mock.calls.map((args) => args.slice(1));
+  };
+
+  it('marks the format whose job ran out of attempts', async () => {
+    expect(await exhaust('jobs.requests.generateAndSavePdf')).toEqual([[42, 'PDF', true]]);
+    expect(await exhaust('gpkg.requests.generateAndSaveGpkg')).toEqual([[42, 'GPKG', true]]);
+  });
+
+  it('ignores a job that makes no request document', async () => {
+    expect(await exhaust('jobs.saveScreenshots')).toEqual([]);
   });
 });
 
