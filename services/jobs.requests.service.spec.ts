@@ -25,6 +25,7 @@ jest.mock('bullmq', () => ({
 import { Context, ServiceBroker } from 'moleculer';
 import { getPlaceScreenshotRefs, getPlaceTableRows, getRequestData } from '../utils/pdf/requests';
 import { PassThrough, Readable } from 'stream';
+import { chunkInformationalSpecies, summaryWindow } from '../utils/pdf/parts';
 import JobsRequestsService, {
   findEmptyScreenshots,
   getRequestSecret,
@@ -138,9 +139,12 @@ describe('findEmptyScreenshots', () => {
 describe('getRequestPdfData', () => {
   const ctx = {} as Context;
   beforeEach(() => {
-    (getRequestData as jest.Mock)
-      .mockReset()
-      .mockResolvedValue({ requestDate: '2026-01-01', translates: {} });
+    (getRequestData as jest.Mock).mockReset().mockResolvedValue({
+      requestDate: '2026-01-01',
+      translates: {},
+      places: [],
+      informationalForms: {},
+    });
     (getPlaceTableRows as jest.Mock).mockReset().mockResolvedValue([{ placeCode: 'RAD-1' }]);
   });
 
@@ -174,15 +178,49 @@ describe('getRequestPdfData', () => {
   });
 
   it('gives the summary every place of the snapshot as a table row, without their forms', async () => {
-    const data = await getRequestPdfData(ctx, 7, 'summary', 0, [3, 1]);
+    const rows = [{ species: 1, observedAt: '2026-01-01', number: 1 }];
+    const data = await getRequestPdfData(ctx, 7, 'summary', 0, [3, 1], [[1]], rows);
 
-    expect(getRequestData).toHaveBeenCalledWith(ctx, 7, { loadPlaces: false });
+    expect(getRequestData).toHaveBeenCalledWith(ctx, 7, {
+      loadPlaces: false,
+      loadInformationalForms: false,
+      loadLegend: true,
+    });
     expect(getPlaceTableRows).toHaveBeenCalledWith(ctx, 7, {
       date: '2026-01-01',
       translatesAndFormTypes: {},
       placeIds: [3, 1],
     });
-    expect(data).toMatchObject({ sections: { summary: true }, places: [{ placeCode: 'RAD-1' }] });
+    expect(data).toMatchObject({
+      sections: { summary: true },
+      places: [{ placeCode: 'RAD-1' }],
+      informationalRows: rows,
+      summary: { offset: 0, end: 3, split: false },
+    });
+  });
+
+  it('gives a later summary window only its own rows, from both snapshots', async () => {
+    const snapshot = Array.from({ length: 20000 }, (_, index) => index + 1);
+    const rows = Array.from({ length: 12000 }, (_, index) => ({
+      species: 1,
+      observedAt: '2026-01-01',
+      number: index + 1,
+    }));
+
+    const data = await getRequestPdfData(ctx, 7, 'summary', 15000, snapshot, [[1]], rows);
+
+    expect(getRequestData).toHaveBeenCalledWith(ctx, 7, {
+      loadPlaces: false,
+      loadInformationalForms: false,
+      loadLegend: false,
+    });
+    expect((getPlaceTableRows as jest.Mock).mock.calls[0][2].placeIds).toEqual(
+      snapshot.slice(15000),
+    );
+    expect(data).toMatchObject({
+      informationalRows: rows.slice(0, 10000),
+      summary: { split: true, end: 30000, informationalStarts: true },
+    });
   });
 
   it('refuses a part without the snapshot its neighbours are printed from', async () => {
@@ -190,38 +228,121 @@ describe('getRequestPdfData', () => {
     await expect(getRequestPdfData(ctx, 7, 'summary')).rejects.toThrow('snapshot');
   });
 
-  it('loads no places for the informational part', async () => {
-    const data = await getRequestPdfData(ctx, 7, 'informational');
+  it('loads no places and only its own species for an informational part', async () => {
+    (getRequestData as jest.Mock).mockResolvedValue({
+      requestDate: '2026-01-01',
+      informationalForms: { 11: { hash: 'f11', forms: [{ id: 1 }] } },
+    });
+    const data = await getRequestPdfData(ctx, 7, 'informational', 2, [], [[5, 9], [11]]);
 
-    expect(getRequestData).toHaveBeenCalledWith(ctx, 7, { loadPlaces: false, loadLegend: false });
-    expect(data).toMatchObject({ sections: { informational: true }, places: [] });
+    expect(getRequestData).toHaveBeenCalledWith(ctx, 7, {
+      loadPlaces: false,
+      loadLegend: false,
+      informationalSpecies: [11],
+    });
+    expect(data).toMatchObject({
+      sections: { informational: true },
+      places: [],
+      informationalOffset: 2,
+    });
+  });
+
+  it('fails a part whose species lost its single observations, so the print takes a new snapshot', async () => {
+    (getRequestData as jest.Mock).mockResolvedValue({
+      requestDate: '2026-01-01',
+      informationalForms: { 5: { hash: 'f5', forms: [{ id: 1 }] } },
+    });
+
+    await expect(getRequestPdfData(ctx, 7, 'informational', 0, [], [[5, 9]])).rejects.toThrow(
+      'Species 9',
+    );
+  });
+
+  it('refuses an informational part that starts where no part of the snapshot does', async () => {
+    await expect(getRequestPdfData(ctx, 7, 'informational', 1, [], [[5, 9]])).rejects.toThrow(
+      'species 1',
+    );
   });
 });
 
 describe('listPdfParts', () => {
-  const describeParts = (placesCount: number, withInformational: boolean) =>
-    listPdfParts(placesCount, withInformational).map(({ part, offset }) => `${part}@${offset}`);
+  const describeParts = (placesCount: number, chunks: number[][] = [[]], rows = 0) =>
+    listPdfParts(placesCount, chunks, rows).map(({ part, offset }) => `${part}@${offset}`);
 
   it('splits the places 400 at a time after the summary, then the informational forms', () => {
-    expect(describeParts(401, true)).toEqual([
-      'summary@0',
-      'places@0',
-      'places@400',
-      'informational@0',
-    ]);
+    expect(describeParts(401)).toEqual(['summary@0', 'places@0', 'places@400', 'informational@0']);
   });
 
   it('adds no empty places part when the count is a multiple of 400', () => {
-    expect(describeParts(800, true)).toEqual([
-      'summary@0',
-      'places@0',
-      'places@400',
-      'informational@0',
-    ]);
+    expect(describeParts(800)).toEqual(['summary@0', 'places@0', 'places@400', 'informational@0']);
   });
 
   it('has no informational part for an invasive request', () => {
-    expect(describeParts(401, false)).toEqual(['summary@0', 'places@0', 'places@400']);
+    expect(describeParts(401, [])).toEqual(['summary@0', 'places@0', 'places@400']);
+  });
+
+  it('starts each informational part at the number of species printed before it', () => {
+    expect(describeParts(0, [[5, 9], [11], [12, 13]])).toEqual([
+      'summary@0',
+      'informational@0',
+      'informational@2',
+      'informational@3',
+    ]);
+  });
+
+  it('prints a summary of more than 15k rows in windows of 15k, places then single observations', () => {
+    expect(describeParts(20000, [[1]], 9000).filter((part) => part.startsWith('summary'))).toEqual([
+      'summary@0',
+      'summary@15000',
+    ]);
+    expect(describeParts(20000, [[1]], 10001).filter((part) => part.startsWith('summary'))).toEqual(
+      ['summary@0', 'summary@15000', 'summary@30000'],
+    );
+  });
+});
+
+describe('chunkInformationalSpecies', () => {
+  const forms = (count: number) => ({ forms: Array.from({ length: count }, () => ({})) });
+
+  it('keeps an empty part when there are no single observations, so the heading still prints', () => {
+    expect(chunkInformationalSpecies({})).toEqual([[]]);
+  });
+
+  it('fills a part up to 2,000 forms and never splits a species', () => {
+    expect(chunkInformationalSpecies({ 1: forms(1500), 2: forms(500), 3: forms(1) })).toEqual([
+      [1, 2],
+      [3],
+    ]);
+    expect(chunkInformationalSpecies({ 1: forms(10), 2: forms(2073), 3: forms(5) })).toEqual([
+      [1],
+      [2],
+      [3],
+    ]);
+  });
+});
+
+describe('summaryWindow', () => {
+  it('keeps a summary of up to 15k rows whole', () => {
+    expect(summaryWindow(0, 10000, 5000)).toMatchObject({ end: 15000, split: false });
+  });
+
+  it('opens the single observations in the window where the places end', () => {
+    expect(summaryWindow(0, 20000, 100)).toMatchObject({ informationalStarts: false });
+    expect(summaryWindow(15000, 20000, 100)).toMatchObject({
+      end: 20100,
+      informationalStarts: true,
+      informationalOffset: 0,
+    });
+    expect(summaryWindow(30000, 20000, 20000)).toMatchObject({
+      end: 40000,
+      informationalStarts: false,
+      informationalOffset: 10000,
+    });
+  });
+
+  it('says "not found" for the single observations in the last window when there are none', () => {
+    expect(summaryWindow(15000, 20000, 0)).toMatchObject({ informationalStarts: true });
+    expect(summaryWindow(0, 20000, 0)).toMatchObject({ informationalStarts: false });
   });
 });
 
@@ -343,7 +464,43 @@ describe('generateAndSavePdf', () => {
     expect(placeIds).toEqual(Array.from({ length: 401 }, (_, index) => index + 1));
     expect(ttl).toBeGreaterThan(60 * 60);
     expect(cacher.set.mock.calls.every(([, , seconds]) => seconds === ttl)).toBe(true);
-    expect(cacher.del).toHaveBeenCalledWith([key.replace('pdf.places.', 'screenshots.'), key]);
+    const skey = key.replace('pdf.places.', '');
+    expect(cacher.del).toHaveBeenCalledWith([
+      `screenshots.${skey}`,
+      key,
+      `pdf.informational.${skey}`,
+      `pdf.informationalRows.${skey}`,
+    ]);
+  });
+
+  it('prints in parts a request whose summary outgrows one print, though its other parts fit', async () => {
+    const { call, result } = await run(400, undefined, 400, {
+      informationalForms: { 1: { hash: 'f1', forms: Array.from({ length: 14601 }, () => ({})) } },
+    });
+    await result;
+
+    expect(calls(call, 'tools.mergePdfs')).toHaveLength(1);
+  });
+
+  it('prints in parts a request of few places but many single observations', async () => {
+    const forms = (count: number) => Array.from({ length: count }, (_, index) => ({ id: index }));
+    const { call, result } = await run(10, undefined, 10, {
+      informationalForms: {
+        1: { hash: 'f1', forms: forms(1500) },
+        2: { hash: 'f2', forms: forms(1500) },
+      },
+    });
+    await result;
+
+    const partUrls = calls(call, 'tools.makePdf').map(([, params]) =>
+      (params as { url: string }).url.replace(/^.*&part=/, ''),
+    );
+    expect(partUrls).toEqual([
+      'informational&offset=0',
+      'informational&offset=1',
+      'summary&offset=0',
+      'places&offset=0',
+    ]);
   });
 
   it('prints the live single observations first, yet joins the parts in document order', async () => {
@@ -460,6 +617,8 @@ describe('generateAndSavePdf', () => {
     expect(cacher.del).toHaveBeenCalledWith([
       expect.stringMatching(/^screenshots\./),
       expect.stringMatching(/^pdf\.places\./),
+      expect.stringMatching(/^pdf\.informational\./),
+      expect.stringMatching(/^pdf\.informationalRows\./),
     ]);
     expect(calls(call, 'minio.removeFile').length).toBe(calls(call, 'minio.uploadFile').length);
   });
@@ -481,6 +640,8 @@ describe('getRequestHtml', () => {
     const cached: Record<string, unknown> = {
       'screenshots.k': { preview: 'p' },
       'pdf.places.k': [1],
+      'pdf.informational.k': [[3]],
+      'pdf.informationalRows.k': [],
     };
     const self = { broker: { cacher: { get: async (key: string) => cached[key] } } };
     const ctx = {
@@ -509,6 +670,8 @@ describe('getRequestHtml', () => {
     const cached: Record<string, unknown> = {
       'screenshots.k': { preview: 'p' },
       'pdf.places.k': [],
+      'pdf.informational.k': [],
+      'pdf.informationalRows.k': [],
     };
     const self = { broker: { cacher: { get: async (key: string) => cached[key] } } };
     const ctx = {

@@ -261,29 +261,40 @@ export async function getInformationalForms(
     translatesAndFormTypes?: RequestClassifiers;
     offset?: number;
     limit?: number;
+    species?: number[];
   },
 ) {
+  // A nested call defaults to 10 s; a request of every endangered place reads 35k forms here.
   const informationalForms: Array<{
     formId: number;
     geom: FeatureCollection;
-  }> = await ctx.call('requests.getInfomationalFormsByRequest', {
-    id: requestId,
-    date: formatDate(opts.date),
-    offset: opts.offset,
-    limit: opts.limit,
-  });
+  }> = await ctx.call(
+    'requests.getInfomationalFormsByRequest',
+    {
+      id: requestId,
+      date: formatDate(opts.date),
+      offset: opts.offset,
+      limit: opts.limit,
+      species: opts.species,
+    },
+    { timeout: 0 },
+  );
 
   // A spread per form copied the whole object each time: 35k forms took minutes.
   const formsGeomByFormId = new Map(informationalForms.map((item) => [item.formId, item.geom]));
 
-  const entities: Form[] = await ctx.call('forms.find', {
-    query: {
-      id: {
-        $in: informationalForms.map((i) => i.formId),
+  const entities: Form[] = await ctx.call(
+    'forms.find',
+    {
+      query: {
+        id: {
+          $in: informationalForms.map((i) => i.formId),
+        },
       },
+      populate: ['source'],
     },
-    populate: ['source'],
-  });
+    { timeout: 0 },
+  );
 
   const forms = entities.map(toExportForm);
 
@@ -375,6 +386,7 @@ export async function getRequestData(
     loadPlaces?: boolean;
     loadInformationalForms?: boolean;
     placeIds?: number[];
+    informationalSpecies?: number[];
   } = {},
 ) {
   opts = _.merge({}, { loadLegend: true, loadPlaces: true, loadInformationalForms: true }, opts);
@@ -406,6 +418,7 @@ export async function getRequestData(
     informationalForms = await getInformationalForms(ctx, id, {
       date: requestDate,
       translatesAndFormTypes,
+      species: opts.informationalSpecies,
     });
   }
 

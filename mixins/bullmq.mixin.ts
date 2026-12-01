@@ -6,9 +6,11 @@
 
 'use strict';
 
-import { Worker, Queue, QueueEvents, FlowProducer } from 'bullmq';
+import { Worker, Queue, QueueEvents, FlowProducer, Job } from 'bullmq';
 import { Context } from 'moleculer';
 import _ from 'lodash';
+
+const STALLED_LIMIT_ERROR = 'job stalled more than allowable limit';
 
 export default {
   settings: {
@@ -45,6 +47,17 @@ export default {
         },
         _.merge({}, this.settings.bullmq.worker, { connection: this.$connection }),
       );
+      this.$worker.on('failed', (job: Job | undefined, err: Error) => {
+        // `attemptsMade` counts the failed attempt; a job that stalls twice fails whatever it has left.
+        const exhausted =
+          err?.message === STALLED_LIMIT_ERROR || job?.attemptsMade >= (job?.opts.attempts ?? 1);
+        if (job && exhausted) {
+          this.broker.emit('jobs.exhausted', {
+            action: `${this.$queueName()}.${job.name}`,
+            params: job.data?.params,
+          });
+        }
+      });
       this.$events = new QueueEvents(this.$queueWithPrefix(), {
         connection: this.$connection,
       });

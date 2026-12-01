@@ -75,17 +75,34 @@ export const RequestDocumentType = {
 };
 
 // Auto-generation on approval and the file-ready notification both iterate this map.
-const GENERATED_DOCUMENTS: Record<string, { field: keyof Request; generateAction: string }> = {
-  [RequestDocumentType.PDF]: { field: 'generatedFile', generateAction: 'requests.generatePdf' },
+const GENERATED_DOCUMENTS: Record<
+  string,
+  { field: keyof Request; generateAction: string; job: string }
+> = {
+  [RequestDocumentType.PDF]: {
+    field: 'generatedFile',
+    generateAction: 'requests.generatePdf',
+    job: 'jobs.requests.generateAndSavePdf',
+  },
   [RequestDocumentType.GEOJSON]: {
     field: 'generatedFileGeojson',
     generateAction: 'requests.generateGeojson',
+    job: 'jobs.requests.generateAndSaveGeojson',
   },
-  [RequestDocumentType.SHP]: { field: 'generatedFileShp', generateAction: 'requests.generateShp' },
-  [RequestDocumentType.GDB]: { field: 'generatedFileGdb', generateAction: 'requests.generateGdb' },
+  [RequestDocumentType.SHP]: {
+    field: 'generatedFileShp',
+    generateAction: 'requests.generateShp',
+    job: 'shp.requests.generateAndSaveShp',
+  },
+  [RequestDocumentType.GDB]: {
+    field: 'generatedFileGdb',
+    generateAction: 'requests.generateGdb',
+    job: 'gdb.requests.generateAndSaveGdb',
+  },
   [RequestDocumentType.GPKG]: {
     field: 'generatedFileGpkg',
     generateAction: 'requests.generateGpkg',
+    job: 'gpkg.requests.generateAndSaveGpkg',
   },
 };
 
@@ -126,6 +143,7 @@ export interface Request extends BaseModelInterface {
   generatedFileShp?: string;
   generatedFileGdb?: string;
   generatedFileGpkg?: string;
+  failedDocuments?: string[];
   speciesTypes: string[];
   status: string;
   tenant: number | Tenant;
@@ -343,6 +361,12 @@ const sanitizeRequestData = ({ value, entity }: FieldHookCallback) => {
       generatedFileGdb: 'string',
 
       generatedFileGpkg: 'string',
+
+      failedDocuments: {
+        type: 'array',
+        columnType: 'json',
+        items: { type: 'string', enum: Object.values(RequestDocumentType) },
+      },
 
       notifyEmail: {
         type: 'string',
@@ -685,6 +709,7 @@ export default class RequestsService extends moleculer.Service {
     const { id, url } = ctx.params;
     const { field } = GENERATED_DOCUMENTS[documentType];
 
+    await this.setDocumentFailed(ctx, id, documentType, false);
     const request: Request = await this.updateEntity(ctx, { id, [field]: url });
 
     // Diffing the five columns in `requests.updated` duplicated a row whenever two saves shared an `oldData`.
@@ -820,15 +845,22 @@ export default class RequestsService extends moleculer.Service {
       },
       limit: 'number|convert|optional',
       offset: 'number|convert|optional',
+      species: { type: 'array', items: { type: 'number', convert: true }, optional: true },
     },
     // cache: {
     //   keys: ['id', 'date'],
     // },
   })
   async getInfomationalFormsByRequest(
-    ctx: Context<{ id: number | number[]; date: string; limit?: number; offset?: number }>,
+    ctx: Context<{
+      id: number | number[];
+      date: string;
+      limit?: number;
+      offset?: number;
+      species?: number[];
+    }>,
   ) {
-    const { id, date, offset, limit } = ctx.params;
+    const { id, date, offset, limit, species } = ctx.params;
     const ids = Array.isArray(id) ? id : [id];
 
     const requests: Request[] = await ctx.call('requests.resolve', {
@@ -838,10 +870,14 @@ export default class RequestsService extends moleculer.Service {
 
     const result = await Promise.all(
       requests.map((request) =>
-        getInformationalFormsByRequestIds([request.id], request.inheritedSpecies, date, {
-          offset,
-          limit,
-        }),
+        getInformationalFormsByRequestIds(
+          [request.id],
+          species
+            ? (request.inheritedSpecies ?? []).filter((speciesId) => species.includes(speciesId))
+            : request.inheritedSpecies,
+          date,
+          { offset, limit },
+        ),
       ),
     );
 
@@ -1264,10 +1300,47 @@ export default class RequestsService extends moleculer.Service {
       initiateAction,
       { id: ctx.params.id },
     );
+    await this.setDocumentFailed(ctx, request.id, documentType, false);
 
     return {
       generating: !!(result?.job?.id || result?.id),
     };
+  }
+
+  @Event()
+  async 'jobs.exhausted'(ctx: Context<{ action: string; params?: { id?: number } }>) {
+    const documentType = Object.keys(GENERATED_DOCUMENTS).find(
+      (type) => GENERATED_DOCUMENTS[type].job === ctx.params.action,
+    );
+    const id = ctx.params.params?.id;
+    if (!documentType || !id) return;
+
+    await this.setDocumentFailed(ctx, id, documentType, true);
+  }
+
+  @Method
+  async setDocumentFailed(ctx: Context, id: number, documentType: string, failed: boolean) {
+    const adapter = await this.getAdapter(ctx);
+    const request: Request = await adapter.findById(id);
+    const { field } = GENERATED_DOCUMENTS[documentType];
+    if (!request || !!request.failedDocuments?.includes(documentType) === failed) return;
+    // A second queued job can run out after the first saved the file; the file wins.
+    if (failed && request[field]) return;
+
+    // One statement each, so formats failing at once cannot overwrite each other's mark.
+    const knex = adapter.client;
+    const documents = `coalesce(failed_documents, '[]'::jsonb)`;
+    const query = knex('requests').where({ id });
+    if (failed) {
+      await query
+        .whereNull(field)
+        .whereRaw(`not jsonb_exists(${documents}, ?)`, [documentType])
+        .update({ failedDocuments: knex.raw(`${documents} || to_jsonb(?::text)`, [documentType]) });
+    } else {
+      await query.update({ failedDocuments: knex.raw(`${documents} - ?::text`, [documentType]) });
+    }
+
+    await this._entityChanged('update', await adapter.findById(id), request, ctx, {});
   }
 
   @Method

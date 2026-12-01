@@ -1,4 +1,14 @@
-<table class="w-full table-striped my-4" cellspacing="0" cellpadding="0">
+<table class="w-full table-striped my-4" cellspacing="0" cellpadding="0"<% if (fixedWidths) { %> style="table-layout: fixed"<% } %>>
+  <% if (fixedWidths) { %>
+  <colgroup>
+    <col style="width: 8%" />
+    <col style="width: 25%" />
+    <col style="width: 25%" />
+    <col style="width: 16%" />
+    <col style="width: 12%" />
+    <col style="width: 14%" />
+  </colgroup>
+  <% } %>
   <thead class="text-left">
     <tr>
       <th class="px-4 py-2">Nr.</th>
@@ -11,9 +21,10 @@
   </thead>
   <% if (places.length) { %>
   <tbody>
+    <% if (rowOffset % 2) { %><tr style="display: none"></tr><% } %>
     <% places.forEach(function(place, index){ %>
     <tr>
-      <td class="px-4 py-2"><%= index+1 %>.</td>
+      <td class="px-4 py-2"><%= rowOffset + index + 1 %>.</td>
       <td class="px-4 py-2"><%= speciesById[place.species].speciesName %></td>
       <td class="px-4 py-2 font-italic"><%= speciesById[place.species].speciesNameLatin %></td>
       <td class="px-4 py-2"><%= place.placeCode %></td>

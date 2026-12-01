@@ -1,4 +1,12 @@
-<table class="w-full table-striped my-4" cellspacing="0" cellpadding="0">
+<table class="w-full table-striped my-4" cellspacing="0" cellpadding="0"<% if (fixedWidths) { %> style="table-layout: fixed"<% } %>>
+    <% if (fixedWidths) { %>
+    <colgroup>
+      <col style="width: 10%" />
+      <col style="width: 35%" />
+      <col style="width: 35%" />
+      <col style="width: 20%" />
+    </colgroup>
+    <% } %>
     <thead class="text-left">
       <tr>
         <th class="px-4 py-2">Nr.</th>
@@ -7,19 +15,17 @@
         <th class="px-4 py-2">Stebėjimo data</th>
       </tr>
     </thead>
-    <% if (Object.keys(informationalForms).length) { %>
+    <% if (rows.length) { %>
     <tbody>
-      <% Object.keys(informationalForms).forEach(function(key) { %>
-        <% informationalForms[key].forms.forEach(function(form, innerIndex) { %>
+      <% if (rowOffset % 2) { %><tr style="display: none"></tr><% } %>
+      <% rows.forEach(function(row) { %>
       <tr>
-        <td class="px-4 py-2"><%= innerIndex + 1 %>.</td>
-        <td class="px-4 py-2"><%= speciesById[key].speciesName %></td>
-        <td class="px-4 py-2 font-italic"><%= speciesById[key].speciesNameLatin %></td>
-        <td class="px-4 py-2"><%= form.observedAt %></td>
+        <td class="px-4 py-2"><%= row.number %>.</td>
+        <td class="px-4 py-2"><%= speciesById[row.species].speciesName %></td>
+        <td class="px-4 py-2 font-italic"><%= speciesById[row.species].speciesNameLatin %></td>
+        <td class="px-4 py-2"><%= row.observedAt %></td>
       </tr>
-      <% }); %>
       <% }); %>
     </tbody>
     <% } %>
   </table>
-  
