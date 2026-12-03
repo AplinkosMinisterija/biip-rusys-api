@@ -77,4 +77,8 @@ POSTMARK_KEY=synthetic-local-test yarn test --runInBand
 yarn build
 ```
 
-This inventory covers the API repository. Frontend source and end-to-end sessions require separate verification. Any caller using an action-name URL needs a declared alias to use the HTTP gateway.
+The coordinator also checked `biip-admin-web` at `73cc2381768bb7207963ce4361c0055d735641f7`. All 112 resource-based URL patterns extracted from `src/modules/species/api.ts` matched the retained alias registry, using representative IDs and PDF generation for dynamic path segments. Its tenant forms submit contact and company details, and no species-module call site references the internal group relationship helpers. This is a static compatibility check, not an end-to-end browser test. The `biip-rusys-web` mirror is unavailable and was not checked.
+
+The full Node 24 run passed 387 tests in 24 suites. A coordinator rerun on Node 18 passed all 54 membership tests and 386 tests overall; the unrelated vector-export test `writeVectorExportLayerFiles > lets a loader failure through after the files it opened are let go` fails with `Cannot call write after a stream was destroyed`. The same test fails on unchanged `origin/main` under Node 18. Build and lint pass on Node 18.
+
+Any caller using an action-name URL needs a declared alias to use the HTTP gateway.
