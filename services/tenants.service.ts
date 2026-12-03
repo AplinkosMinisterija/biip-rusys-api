@@ -2,6 +2,7 @@
 
 import moleculer, { Context } from 'moleculer';
 import { Action, Service } from 'moleculer-decorators';
+import pick from 'lodash/pick';
 
 import DbConnection from '../mixins/database.mixin';
 import {
@@ -143,10 +144,12 @@ export interface Tenant extends BaseModelInterface {
   actions: {
     create: {
       rest: null,
+      visibility: 'public',
     },
 
     update: {
-      types: [EndpointType.ADMIN, EndpointType.TENANT_ADMIN],
+      rest: null,
+      visibility: 'public',
     },
 
     remove: {
@@ -157,6 +160,7 @@ export interface Tenant extends BaseModelInterface {
 })
 export default class TenantsService extends moleculer.Service {
   @Action({
+    visibility: 'public',
     params: {
       authGroup: 'any',
       email: {
@@ -216,6 +220,15 @@ export default class TenantsService extends moleculer.Service {
       authGroup: authGroup.id,
       ...dataToSave,
     });
+  }
+
+  @Action({
+    rest: 'PATCH /:id',
+    types: [EndpointType.ADMIN, EndpointType.TENANT_ADMIN],
+  })
+  async updateDetails(ctx: Context) {
+    // The local auth-group binding is supplied by the auth service on creation.
+    return ctx.call('tenants.update', pick(ctx.params, 'id', 'name', 'email', 'phone', 'code'));
   }
 
   @Action({

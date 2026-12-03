@@ -133,6 +133,7 @@ export default class AuthService extends moleculer.Service {
   }
 
   @Action({
+    visibility: 'public',
     params: {
       authUser: 'any',
       authUserGroups: 'array',
