@@ -35,6 +35,7 @@ export interface TenantUser extends BaseModelInterface {
   mixins: [
     DbConnection({
       rest: false,
+      actionVisibility: 'public',
       collection: 'tenantUsers',
     }),
   ],
@@ -283,6 +284,7 @@ export default class TenantUsersService extends moleculer.Service {
   }
 
   @Action({
+    visibility: 'public',
     params: {
       authGroup: 'any',
       userId: {

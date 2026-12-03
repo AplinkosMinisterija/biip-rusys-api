@@ -52,6 +52,10 @@ export const AuthType = {
   MAPS_PRIVATE: 'MAPS_PRIVATE',
 };
 
+// Moleculer Web checks the whitelist for both configured and generated aliases.
+// The negative matches keep bulk writes and node management off the gateway.
+const allowedHttpAction = /^(?!\$node\.)(?!.*\.(?:createMany|updateMany|removeMany|replace|removeAllEntities)$).+$/;
+
 @Service({
   name: 'api',
   mixins: [ApiGateway],
@@ -86,6 +90,7 @@ export const AuthType = {
     routes: [
       {
         path: '/public',
+        mappingPolicy: 'restrict',
         aliases: {
           'GET /species': 'taxonomies.species.getPublicItems',
           'GET /species/:id': 'taxonomies.species.getPublicItem',
@@ -93,6 +98,7 @@ export const AuthType = {
       },
       {
         path: '/auth',
+        mappingPolicy: 'restrict',
         authorization: false,
         authentication: false,
         whitelist: ['auth.login', 'auth.evartai.sign', 'auth.evartai.login', 'auth.refreshToken'],
@@ -101,14 +107,12 @@ export const AuthType = {
           'POST /evartai/sign': 'auth.evartai.sign',
           'POST /evartai/login': 'auth.evartai.login',
           'POST /refresh': 'auth.refreshToken',
+          'POST /refreshToken': 'auth.refreshToken',
         },
       },
       {
         path: '',
-        whitelist: [
-          // Access to any actions in all services under "/api" URL
-          '**',
-        ],
+        whitelist: [allowedHttpAction],
 
         // Route-level Express middlewares. More info: https://moleculer.services/docs/0.14/moleculer-web.html#Middlewares
         use: [Handlers.requestHandler(), Handlers.tracingHandler()],
@@ -127,6 +131,8 @@ export const AuthType = {
         autoAliases: true,
 
         aliases: {
+          'GET /auth/me': 'auth.me',
+          'POST /auth/users/logout': 'auth.users.logout',
           'GET /profiles': 'tenantUsers.getProfiles',
           'POST /users/logout': 'auth.users.logout',
           'GET /users/me': 'auth.me',
@@ -180,7 +186,7 @@ export const AuthType = {
         },
 
         // Mapping policy setting. More info: https://moleculer.services/docs/0.14/moleculer-web.html#Mapping-policy
-        mappingPolicy: 'all', // Available values: "all", "restrict"
+        mappingPolicy: 'restrict',
 
         // Enable/disable logging
         logging: true,

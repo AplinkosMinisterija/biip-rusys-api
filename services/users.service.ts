@@ -2,6 +2,7 @@
 
 import moleculer, { Context } from 'moleculer';
 import { Action, Event, Method, Service } from 'moleculer-decorators';
+import pick from 'lodash/pick';
 
 import DbConnection, { PopulateHandlerFn } from '../mixins/database.mixin';
 import {
@@ -340,7 +341,7 @@ export default class UsersService extends moleculer.Service {
 
     const user: User = await ctx.call('users.findOrCreate', {
       authUser: authUser,
-      ...ctx.params,
+      ...pick(ctx.params, 'firstName', 'lastName', 'email', 'phone'),
     });
 
     if (authGroupId) {
@@ -377,6 +378,7 @@ export default class UsersService extends moleculer.Service {
   }
 
   @Action({
+    visibility: 'public',
     params: {
       authUser: 'any',
     },
@@ -393,6 +395,7 @@ export default class UsersService extends moleculer.Service {
   }
 
   @Action({
+    visibility: 'public',
     params: {
       authUser: 'any',
       update: {
